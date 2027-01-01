@@ -112,8 +112,11 @@ public final class KvitteringHandlerInterceptor implements HandlerInterceptor {
         }
 
         ClaimResult.Claimed claimed = (ClaimResult.Claimed) result;
+        @Nullable AutoCloseable heartbeat = annotation.mode() == io.github.khopland.kvittering.IdempotencyMode.NON_TRANSACTIONAL
+                ? kvittering.startLeaseHeartbeat(key, claimed.fenceToken(), properties.leaseDuration())
+                : null;
         ActiveClaim activeClaim =
-                new ActiveClaim(key, claimed.fenceToken(), ttl, annotation.mode(), response);
+                new ActiveClaim(key, claimed.fenceToken(), ttl, annotation.mode(), response, heartbeat);
         request.setAttribute(ActiveClaim.REQUEST_ATTRIBUTE, activeClaim);
         ActiveClaim.bind(activeClaim);
         return true;
@@ -127,10 +130,11 @@ public final class KvitteringHandlerInterceptor implements HandlerInterceptor {
             @Nullable Exception ex) {
         ActiveClaim.clear();
         Object attr = request.getAttribute(ActiveClaim.REQUEST_ATTRIBUTE);
-        if (!(attr instanceof ActiveClaim claim) || claim.isHandled()) {
+        if (!(attr instanceof ActiveClaim claim)) {
             return;
         }
-        if (!claim.markHandled()) {
+        claim.stopHeartbeat();
+        if (claim.isHandled() || !claim.markHandled()) {
             return;
         }
 

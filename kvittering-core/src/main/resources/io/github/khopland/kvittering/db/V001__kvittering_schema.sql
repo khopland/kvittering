@@ -1,6 +1,23 @@
-CREATE SCHEMA IF NOT EXISTS {{schema}};
+-- Kvittering core schema. Pure DDL: no functions, no triggers, no stored procedures.
+-- Used directly by KvitteringSchema, Flyway (classpath:io/github/khopland/kvittering/db),
+-- and Liquibase (io/github/khopland/kvittering/db/liquibase/kvittering-changelog.xml).
 
-CREATE TABLE IF NOT EXISTS {{schema}}.record (
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'kvittering') THEN
+        CREATE SCHEMA kvittering;
+    END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS kvittering.schema_version (
+    version      INT         PRIMARY KEY,
+    needs        INT         NOT NULL,
+    applied_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    module       TEXT        NOT NULL,
+    description  TEXT        NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kvittering.record (
     scope               TEXT        NOT NULL,
     idempotency_key     TEXT        NOT NULL,
     status              TEXT        NOT NULL CHECK (status IN ('IN_PROGRESS', 'COMPLETED')),
@@ -21,9 +38,13 @@ CREATE TABLE IF NOT EXISTS {{schema}}.record (
 );
 
 CREATE INDEX IF NOT EXISTS idx_kvittering_record_expires
-    ON {{schema}}.record (expires_at)
+    ON kvittering.record (expires_at)
     WHERE status = 'COMPLETED';
 
 CREATE INDEX IF NOT EXISTS idx_kvittering_record_in_progress
-    ON {{schema}}.record (lease_until)
+    ON kvittering.record (lease_until)
     WHERE status = 'IN_PROGRESS';
+
+INSERT INTO kvittering.schema_version (version, needs, module, description)
+VALUES (1, 1, 'kvittering-core', 'Initial Kvittering schema')
+ON CONFLICT (version) DO NOTHING;

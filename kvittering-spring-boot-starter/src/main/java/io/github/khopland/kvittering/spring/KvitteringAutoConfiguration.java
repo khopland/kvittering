@@ -1,8 +1,11 @@
 package io.github.khopland.kvittering.spring;
 
 import io.github.khopland.kvittering.Kvittering;
+import io.github.khopland.kvittering.KvitteringAdmin;
+import io.github.khopland.kvittering.KvitteringObserver;
 import java.lang.reflect.Method;
 import java.time.Clock;
+import java.util.List;
 import javax.sql.DataSource;
 import org.jspecify.annotations.Nullable;
 import org.springframework.aop.Advisor;
@@ -34,8 +37,13 @@ import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandl
             "org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration",
             "org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration",
             "org.springframework.boot.transaction.autoconfigure.TransactionAutoConfiguration",
+            "org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration",
+            "org.springframework.boot.autoconfigure.flyway.FlywayAutoConfiguration",
+            "org.springframework.boot.liquibase.autoconfigure.LiquibaseAutoConfiguration",
+            "org.springframework.boot.autoconfigure.liquibase.LiquibaseAutoConfiguration",
             "org.springframework.boot.jackson.autoconfigure.JacksonAutoConfiguration",
-            "org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration"
+            "org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration",
+            "io.github.khopland.kvittering.spring.KvitteringMetricsAutoConfiguration"
         })
 @ConditionalOnBean(DataSource.class)
 @ConditionalOnProperty(name = "kvittering.enabled", havingValue = "true", matchIfMissing = true)
@@ -52,12 +60,15 @@ public class KvitteringAutoConfiguration {
     Kvittering kvittering(
             KvitteringProperties properties,
             BeanFactory beanFactory,
-            ObjectProvider<Clock> clockProvider) {
+            ObjectProvider<Clock> clockProvider,
+            ObjectProvider<KvitteringObserver> observers) {
         DataSource dataSource = resolveDataSource(properties, beanFactory);
+        List<KvitteringObserver> observerList = observers.orderedStream().toList();
         return Kvittering.builder(dataSource)
                 .schema(properties.schema())
                 .clock(clockProvider.getIfAvailable(Clock::systemUTC))
                 .autoMigrate(properties.autoMigrate())
+                .verifySchema(properties.verifySchema())
                 .defaultTtl(properties.defaultTtl())
                 .leaseDuration(properties.leaseDuration())
                 .defaultWaitTimeout(properties.defaultWaitTimeout())
@@ -67,7 +78,14 @@ public class KvitteringAutoConfiguration {
                 .maxResponseBodyBytes(properties.maxResponseBodyBytes())
                 .notifyChannel(properties.notifyChannel())
                 .enableListenNotify(properties.enableListenNotify())
+                .observer(KvitteringObserver.composite(observerList))
                 .build();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    KvitteringAdmin kvitteringAdmin(Kvittering kvittering) {
+        return kvittering.admin();
     }
 
     @Bean

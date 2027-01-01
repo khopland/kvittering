@@ -13,6 +13,7 @@ public record KvitteringProperties(
         @DefaultValue("true") boolean enabled,
         @DefaultValue(KvitteringSchema.DEFAULT_NAME) String schema,
         @DefaultValue("true") boolean autoMigrate,
+        @DefaultValue("true") boolean verifySchema,
         @DefaultValue("Idempotency-Key") String header,
         @DefaultValue("Idempotency-Replayed") String replayHeader,
         @DefaultValue("24h") Duration defaultTtl,

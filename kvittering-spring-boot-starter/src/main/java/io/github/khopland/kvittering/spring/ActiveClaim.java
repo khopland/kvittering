@@ -19,6 +19,7 @@ final class ActiveClaim {
     private final Duration ttl;
     private final IdempotencyMode mode;
     private final HttpServletResponse response;
+    private final @Nullable AutoCloseable leaseHeartbeat;
     private final AtomicBoolean handled = new AtomicBoolean();
 
     ActiveClaim(
@@ -26,12 +27,14 @@ final class ActiveClaim {
             UUID fenceToken,
             Duration ttl,
             IdempotencyMode mode,
-            HttpServletResponse response) {
+            HttpServletResponse response,
+            @Nullable AutoCloseable leaseHeartbeat) {
         this.key = key;
         this.fenceToken = fenceToken;
         this.ttl = ttl;
         this.mode = mode;
         this.response = response;
+        this.leaseHeartbeat = leaseHeartbeat;
     }
 
     static void bind(ActiveClaim claim) {
@@ -72,5 +75,16 @@ final class ActiveClaim {
 
     boolean isHandled() {
         return handled.get();
+    }
+
+    void stopHeartbeat() {
+        AutoCloseable hb = this.leaseHeartbeat;
+        if (hb != null) {
+            try {
+                hb.close();
+            } catch (Exception ignored) {
+                // Best-effort heartbeat shutdown
+            }
+        }
     }
 }

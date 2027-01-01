@@ -61,12 +61,15 @@ public final class Kvittering implements AutoCloseable {
     private final int sweepBatchSize;
     private final int maxResponseBodyBytes;
     private final boolean autoMigrate;
+    private final boolean verifySchema;
+    private final KvitteringObserver observer;
 
     private final PostgresIdempotencyStore store;
     private final CompletionNotifier notifier;
+    private final KvitteringAdmin admin;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
-    private volatile @Nullable ScheduledExecutorService sweeper;
+    private volatile @Nullable ScheduledExecutorService maintenanceExecutor;
     private volatile @Nullable ScheduledFuture<?> sweepTask;
 
     private Kvittering(Builder builder) {
@@ -80,6 +83,8 @@ public final class Kvittering implements AutoCloseable {
         this.sweepBatchSize = builder.sweepBatchSize;
         this.maxResponseBodyBytes = builder.maxResponseBodyBytes;
         this.autoMigrate = builder.autoMigrate;
+        this.verifySchema = builder.verifySchema;
+        this.observer = builder.observer;
 
         this.store = new PostgresIdempotencyStore(
                 dataSource,
@@ -91,6 +96,7 @@ public final class Kvittering implements AutoCloseable {
                 builder.notificationDataSource != null ? builder.notificationDataSource : dataSource;
         this.notifier = new CompletionNotifier(
                 dataSource, listenDs, builder.notifyChannel, builder.enableListenNotify);
+        this.admin = new KvitteringAdmin(store, notifier, observer, sweepBatchSize);
     }
 
     public static Builder builder(DataSource dataSource) {
@@ -110,14 +116,14 @@ public final class Kvittering implements AutoCloseable {
         }
         if (autoMigrate) {
             KvitteringSchema.migrate(dataSource, schema);
+        } else if (verifySchema) {
+            KvitteringSchema.verify(dataSource, schema);
         }
         notifier.start();
+        ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r ->
+                Thread.ofPlatform().daemon(true).name("kvittering-maintenance").unstarted(r));
+        this.maintenanceExecutor = exec;
         if (!sweepInterval.isZero()) {
-            ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = Thread.ofPlatform().daemon(true).name("kvittering-sweeper").unstarted(r);
-                return t;
-            });
-            this.sweeper = exec;
             long intervalMillis = sweepInterval.toMillis();
             this.sweepTask = exec.scheduleWithFixedDelay(
                     this::runSweepSafely, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
@@ -133,7 +139,9 @@ public final class Kvittering implements AutoCloseable {
             RequestFingerprint fingerprint,
             Duration lease,
             Duration ttl) {
-        return store.claim(key, fingerprint, lease, ttl);
+        ClaimResult result = store.claim(key, fingerprint, lease, ttl);
+        recordClaimObservation(key, result);
+        return result;
     }
 
     /**
@@ -153,13 +161,16 @@ public final class Kvittering implements AutoCloseable {
 
         ClaimResult first = store.claim(key, fingerprint, lease, ttl);
         if (onConcurrent == OnConcurrent.CONFLICT || !(first instanceof ClaimResult.InProgress)) {
+            recordClaimObservation(key, first);
             return first;
         }
         if (waitTimeout.isZero() || waitTimeout.isNegative()) {
+            recordClaimObservation(key, first);
             return first;
         }
 
-        long deadlineNanos = System.nanoTime() + waitTimeout.toNanos();
+        long startNanos = System.nanoTime();
+        long deadlineNanos = startNanos + waitTimeout.toNanos();
         ClaimResult latest = first;
         while (latest instanceof ClaimResult.InProgress) {
             long remainingNanos = deadlineNanos - System.nanoTime();
@@ -171,11 +182,11 @@ public final class Kvittering implements AutoCloseable {
                 // Re-check after registering waiter to eliminate any lost-wakeup window.
                 latest = store.claim(key, fingerprint, lease, ttl);
                 if (!(latest instanceof ClaimResult.InProgress)) {
-                    return latest;
+                    break;
                 }
                 long waitNanos = deadlineNanos - System.nanoTime();
                 if (waitNanos <= 0L) {
-                    return latest;
+                    break;
                 }
                 try {
                     waiter.future.get(waitNanos, TimeUnit.NANOSECONDS);
@@ -183,7 +194,7 @@ public final class Kvittering implements AutoCloseable {
                     break;
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    return latest;
+                    break;
                 } catch (ExecutionException e) {
                     // Waiters are only ever completed with null.
                 }
@@ -192,6 +203,8 @@ public final class Kvittering implements AutoCloseable {
             }
             latest = store.claim(key, fingerprint, lease, ttl);
         }
+        observer.onWaitCompleted(key, Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos)), latest);
+        recordClaimObservation(key, latest);
         return latest;
     }
 
@@ -205,7 +218,13 @@ public final class Kvittering implements AutoCloseable {
             UUID fenceToken,
             StoredResponse response,
             Duration ttl) {
-        store.complete(connection, key, fenceToken, response, ttl);
+        try {
+            store.complete(connection, key, fenceToken, response, ttl);
+            observer.onCompleted(key, response.status(), response.bodyLength());
+        } catch (IdempotencyFenceLostException e) {
+            observer.onFenceLost(key);
+            throw e;
+        }
     }
 
     /**
@@ -216,8 +235,14 @@ public final class Kvittering implements AutoCloseable {
             UUID fenceToken,
             StoredResponse response,
             Duration ttl) {
-        store.complete(key, fenceToken, response, ttl);
-        notifier.notifyChange(key);
+        try {
+            store.complete(key, fenceToken, response, ttl);
+            observer.onCompleted(key, response.status(), response.bodyLength());
+            notifier.notifyChange(key);
+        } catch (IdempotencyFenceLostException e) {
+            observer.onFenceLost(key);
+            throw e;
+        }
     }
 
     /**
@@ -226,6 +251,7 @@ public final class Kvittering implements AutoCloseable {
     public boolean release(IdempotencyKey key, UUID fenceToken) {
         boolean released = store.release(key, fenceToken);
         if (released) {
+            observer.onReleased(key);
             notifier.notifyChange(key);
         }
         return released;
@@ -233,6 +259,56 @@ public final class Kvittering implements AutoCloseable {
 
     public boolean extendLease(IdempotencyKey key, UUID fenceToken, Duration lease) {
         return store.extendLease(key, fenceToken, lease);
+    }
+
+    /**
+     * Starts a periodic background lease heartbeat for long-running {@code NON_TRANSACTIONAL} handlers.
+     * Close the returned handle as soon as the handler finishes (or completes/releases).
+     */
+    public AutoCloseable startLeaseHeartbeat(IdempotencyKey key, UUID fenceToken, Duration lease) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(fenceToken, "fenceToken");
+        Objects.requireNonNull(lease, "lease");
+        ScheduledExecutorService exec = this.maintenanceExecutor;
+        if (exec == null || closed.get()) {
+            return () -> {};
+        }
+        long periodMillis = Math.max(100L, lease.toMillis() / 3L);
+        AtomicBoolean stopped = new AtomicBoolean();
+        final ScheduledFuture<?>[] holder = new ScheduledFuture<?>[1];
+        holder[0] = exec.scheduleAtFixedRate(
+                () -> {
+                    if (stopped.get() || closed.get()) {
+                        return;
+                    }
+                    try {
+                        boolean extended = store.extendLease(key, fenceToken, lease);
+                        if (!extended) {
+                            stopped.set(true);
+                            ScheduledFuture<?> f = holder[0];
+                            if (f != null) {
+                                f.cancel(false);
+                            }
+                        }
+                    } catch (RuntimeException e) {
+                        LOG.debug("Lease heartbeat failed for {}: {}", key, e.getMessage());
+                    }
+                },
+                periodMillis,
+                periodMillis,
+                TimeUnit.MILLISECONDS);
+        return () -> {
+            if (stopped.compareAndSet(false, true)) {
+                ScheduledFuture<?> f = holder[0];
+                if (f != null) {
+                    f.cancel(false);
+                }
+            }
+        };
+    }
+
+    public KvitteringAdmin admin() {
+        return admin;
     }
 
     public void notifyCompletion(IdempotencyKey key) {
@@ -304,11 +380,15 @@ public final class Kvittering implements AutoCloseable {
     }
 
     public int sweepExpired() {
-        return store.sweepExpired(sweepBatchSize);
+        return sweepExpired(sweepBatchSize);
     }
 
     public int sweepExpired(int batchSize) {
-        return store.sweepExpired(batchSize);
+        int deleted = store.sweepExpired(batchSize);
+        if (deleted > 0) {
+            observer.onSwept(deleted);
+        }
+        return deleted;
     }
 
     public Optional<IdempotencyRecord> inspect(IdempotencyKey key) {
@@ -361,10 +441,23 @@ public final class Kvittering implements AutoCloseable {
                 total += deleted;
             } while (deleted == sweepBatchSize && !closed.get());
             if (total > 0) {
+                observer.onSwept(total);
                 LOG.debug("Swept {} expired idempotency records", total);
             }
         } catch (RuntimeException e) {
             LOG.warn("Failed to sweep expired idempotency records: {}", e.getMessage());
+        }
+    }
+
+    private void recordClaimObservation(IdempotencyKey key, ClaimResult result) {
+        if (result instanceof ClaimResult.Claimed claimed) {
+            observer.onClaimed(key, claimed.attempt());
+        } else if (result instanceof ClaimResult.Completed) {
+            observer.onReplayed(key);
+        } else if (result instanceof ClaimResult.InProgress) {
+            observer.onConflict(key);
+        } else if (result instanceof ClaimResult.FingerprintMismatch) {
+            observer.onFingerprintMismatch(key);
         }
     }
 
@@ -375,7 +468,7 @@ public final class Kvittering implements AutoCloseable {
             if (task != null) {
                 task.cancel(false);
             }
-            ScheduledExecutorService exec = this.sweeper;
+            ScheduledExecutorService exec = this.maintenanceExecutor;
             if (exec != null) {
                 exec.shutdownNow();
             }
@@ -398,6 +491,8 @@ public final class Kvittering implements AutoCloseable {
         private String notifyChannel = DEFAULT_NOTIFY_CHANNEL;
         private boolean enableListenNotify = true;
         private boolean autoMigrate = true;
+        private boolean verifySchema = true;
+        private KvitteringObserver observer = KvitteringObserver.NOOP;
 
         private Builder(DataSource dataSource) {
             this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
@@ -490,6 +585,20 @@ public final class Kvittering implements AutoCloseable {
 
         public Builder autoMigrate(boolean autoMigrate) {
             this.autoMigrate = autoMigrate;
+            return this;
+        }
+
+        /**
+         * When {@code autoMigrate} is {@code false} (e.g. Flyway or Liquibase manages migrations), verifies at
+         * startup that {@code <schema>.schema_version} exists and is compatible. Defaults to {@code true}.
+         */
+        public Builder verifySchema(boolean verifySchema) {
+            this.verifySchema = verifySchema;
+            return this;
+        }
+
+        public Builder observer(KvitteringObserver observer) {
+            this.observer = Objects.requireNonNull(observer, "observer");
             return this;
         }
 

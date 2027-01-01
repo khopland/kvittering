@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                        https://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+    <!--
+      Kvittering's PostgreSQL schema.
+      Include this from your application's master Liquibase changelog with:
+        <include file="io/github/khopland/kvittering/db/liquibase/kvittering-changelog.xml"/>
+      and disable built-in migration (kvittering.auto-migrate=false).
+      To install into a custom schema, set the Liquibase property "kvittering.schema" before including
+      this changelog (or via Spring Boot: spring.liquibase.parameters.kvittering.schema=orders_idem).
+    -->
+
+    <property name="kvittering.schema" value="kvittering"/>
+
+    <includeAll path="changes/" relativeToChangelogFile="true"/>
+
+</databaseChangeLog>

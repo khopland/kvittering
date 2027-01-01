@@ -37,6 +37,7 @@
   <modules>
     <module>kvittering-bom</module>
     <module>kvittering-core</module>
+    <module>kvittering-micrometer</module>
     <module>kvittering-test</module>
     <module>kvittering-spring-boot-starter</module>
   </modules>
@@ -58,6 +59,7 @@
     <assertj.version>3.27.7</assertj.version>
     <embedded-postgres.version>2.2.3</embedded-postgres.version>
     <embedded-postgres-binaries.version>17.12.0</embedded-postgres-binaries.version>
+    <micrometer.version>1.18.1</micrometer.version>
     <errorprone.version>2.54.0</errorprone.version>
     <nullaway.version>0.14.4</nullaway.version>
   </properties>
@@ -67,6 +69,11 @@
       <dependency>
         <groupId>io.github.khopland.kvittering</groupId>
         <artifactId>kvittering-core</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.github.khopland.kvittering</groupId>
+        <artifactId>kvittering-micrometer</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -97,6 +104,13 @@
         <groupId>io.zonky.test.postgres</groupId>
         <artifactId>embedded-postgres-binaries-bom</artifactId>
         <version>${embedded-postgres-binaries.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>io.micrometer</groupId>
+        <artifactId>micrometer-bom</artifactId>
+        <version>${micrometer.version}</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>

@@ -38,6 +38,11 @@ public final class PostgresIdempotencyStore {
     private final String sweepExpiredSql;
     private final String countInProgressSql;
     private final String countExpiredInProgressSql;
+    private final String listInProgressSql;
+    private final String listExpiredInProgressSql;
+    private final String listRecentSql;
+    private final String forceUnlockRecordSql;
+    private final String forceDeleteRecordSql;
 
     PostgresIdempotencyStore(
             DataSource dataSource,
@@ -61,6 +66,11 @@ public final class PostgresIdempotencyStore {
         this.sweepExpiredSql = SqlLoader.load("sql/sweep_expired.sql", validSchema);
         this.countInProgressSql = SqlLoader.load("sql/count_in_progress.sql", validSchema);
         this.countExpiredInProgressSql = SqlLoader.load("sql/count_expired_in_progress.sql", validSchema);
+        this.listInProgressSql = SqlLoader.load("sql/list_in_progress.sql", validSchema);
+        this.listExpiredInProgressSql = SqlLoader.load("sql/list_expired_in_progress.sql", validSchema);
+        this.listRecentSql = SqlLoader.load("sql/list_recent.sql", validSchema);
+        this.forceUnlockRecordSql = SqlLoader.load("sql/force_unlock_record.sql", validSchema);
+        this.forceDeleteRecordSql = SqlLoader.load("sql/force_delete_record.sql", validSchema);
     }
 
     /**
@@ -352,6 +362,89 @@ public final class PostgresIdempotencyStore {
         } catch (SQLException e) {
             throw new KvitteringException("Failed to count expired IN_PROGRESS records", e);
         }
+    }
+
+    public List<IdempotencyRecord> listInProgress(int limit) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        try (Connection conn = dataSource.getConnection();
+                PreparedStatement ps = conn.prepareStatement(listInProgressSql)) {
+            ps.setInt(1, limit);
+            return readRows(ps);
+        } catch (SQLException e) {
+            throw new KvitteringException("Failed to list IN_PROGRESS records", e);
+        }
+    }
+
+    public List<IdempotencyRecord> listExpiredInProgress(int limit) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        Instant now = clock.instant();
+        try (Connection conn = dataSource.getConnection();
+                PreparedStatement ps = conn.prepareStatement(listExpiredInProgressSql)) {
+            ps.setObject(1, toUtc(now));
+            ps.setInt(2, limit);
+            return readRows(ps);
+        } catch (SQLException e) {
+            throw new KvitteringException("Failed to list expired IN_PROGRESS records", e);
+        }
+    }
+
+    public List<IdempotencyRecord> listRecent(int limit) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        try (Connection conn = dataSource.getConnection();
+                PreparedStatement ps = conn.prepareStatement(listRecentSql)) {
+            ps.setInt(1, limit);
+            return readRows(ps);
+        } catch (SQLException e) {
+            throw new KvitteringException("Failed to list recent idempotency records", e);
+        }
+    }
+
+    public boolean forceUnlock(IdempotencyKey key) {
+        Objects.requireNonNull(key, "key");
+        return executeSingleKeyDelete(forceUnlockRecordSql, key, "force-unlock");
+    }
+
+    public boolean forceDelete(IdempotencyKey key) {
+        Objects.requireNonNull(key, "key");
+        return executeSingleKeyDelete(forceDeleteRecordSql, key, "delete");
+    }
+
+    private boolean executeSingleKeyDelete(String sql, IdempotencyKey key, String verb) {
+        try (Connection conn = dataSource.getConnection()) {
+            boolean originalAutoCommit = conn.getAutoCommit();
+            try {
+                conn.setAutoCommit(true);
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    ps.setString(1, key.scope());
+                    ps.setString(2, key.key());
+                    return ps.executeUpdate() == 1;
+                }
+            } finally {
+                try {
+                    conn.setAutoCommit(originalAutoCommit);
+                } catch (SQLException ignored) {
+                    // Connection is returning to pool
+                }
+            }
+        } catch (SQLException e) {
+            throw new KvitteringException("Failed to " + verb + " idempotency key " + key, e);
+        }
+    }
+
+    private List<IdempotencyRecord> readRows(PreparedStatement ps) throws SQLException {
+        java.util.ArrayList<IdempotencyRecord> rows = new java.util.ArrayList<>();
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                rows.add(mapRow(rs));
+            }
+        }
+        return List.copyOf(rows);
     }
 
     private boolean tryInsertClaim(
