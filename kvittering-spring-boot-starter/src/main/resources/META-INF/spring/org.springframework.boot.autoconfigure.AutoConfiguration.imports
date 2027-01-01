@@ -1,0 +1,2 @@
+io.github.khopland.kvittering.spring.KvitteringAutoConfiguration
+io.github.khopland.kvittering.spring.KvitteringHealthAutoConfiguration

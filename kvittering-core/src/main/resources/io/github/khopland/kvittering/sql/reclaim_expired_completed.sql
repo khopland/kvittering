@@ -1,0 +1,20 @@
+UPDATE {{schema}}.record
+SET status = 'IN_PROGRESS',
+    fence_token = ?,
+    attempt = 1,
+    request_fingerprint = ?,
+    http_status = NULL,
+    content_type = NULL,
+    response_headers = NULL,
+    response_body = NULL,
+    body_encoding = 'IDENTITY',
+    created_at = ?,
+    started_at = ?,
+    lease_until = ?,
+    completed_at = NULL,
+    expires_at = ?
+WHERE scope = ?
+  AND idempotency_key = ?
+  AND status = 'COMPLETED'
+  AND fence_token = ?
+  AND expires_at <= ?
