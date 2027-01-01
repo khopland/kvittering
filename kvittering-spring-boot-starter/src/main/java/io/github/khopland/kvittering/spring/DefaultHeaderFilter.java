@@ -4,9 +4,9 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Default {@link HeaderFilter}: strips hop-by-hop, transport, credential, and per-response signed headers
- * (such as {@code Set-Cookie}, {@code Authorization}, {@code Date}, {@code Content-Length}, and Budstikke's
- * {@code Live-Token}). {@code Content-Type} is stored in its dedicated column and excluded from the header list.
+ * Default {@link HeaderFilter}: strips hop-by-hop, transport, CORS, Vary, credential, and per-response
+ * signed headers (such as {@code Set-Cookie}, {@code Authorization}, {@code Date}, {@code Content-Length},
+ * {@code Access-Control-*}, {@code Vary}, and Budstikke's {@code Live-Token}).
  */
 public final class DefaultHeaderFilter implements HeaderFilter {
 
@@ -26,6 +26,7 @@ public final class DefaultHeaderFilter implements HeaderFilter {
             "trailer",
             "transfer-encoding",
             "upgrade",
+            "vary",
             "www-authenticate");
 
     @Override
@@ -33,6 +34,10 @@ public final class DefaultHeaderFilter implements HeaderFilter {
         if (headerName.isBlank()) {
             return false;
         }
-        return !EXCLUDED.contains(headerName.toLowerCase(Locale.ROOT));
+        String lower = headerName.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("access-control-")) {
+            return false;
+        }
+        return !EXCLUDED.contains(lower);
     }
 }

@@ -4,9 +4,11 @@ import io.github.khopland.kvittering.ClaimResult;
 import io.github.khopland.kvittering.FingerprintMismatchException;
 import io.github.khopland.kvittering.IdempotencyConflictException;
 import io.github.khopland.kvittering.IdempotencyKey;
+import io.github.khopland.kvittering.IdempotencyMode;
 import io.github.khopland.kvittering.InvalidIdempotencyKeyException;
 import io.github.khopland.kvittering.Kvittering;
 import io.github.khopland.kvittering.RequestFingerprint;
+import io.github.khopland.kvittering.ResponseTooLargeException;
 import io.github.khopland.kvittering.StoredHeader;
 import io.github.khopland.kvittering.StoredResponse;
 import jakarta.servlet.http.HttpServletRequest;
@@ -25,17 +27,16 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.convert.DurationStyle;
 import org.springframework.core.annotation.AnnotatedElementUtils;
+import org.springframework.http.MediaType;
 import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.util.ContentCachingResponseWrapper;
 import org.springframework.web.util.WebUtils;
 
 /**
- * Spring MVC {@link HandlerInterceptor} that performs Phase 1 claiming (before {@code @RequestBody}
- * deserialization and {@code @Valid}) and replays completed responses immediately.
- *
- * <p>In {@link IdempotencyMode#NON_TRANSACTIONAL} mode, {@link #afterCompletion} also persists the
- * captured response from {@link ContentCachingResponseWrapper} or releases the claim on retryable failure.
+ * Spring MVC {@link HandlerInterceptor} registered at {@code Ordered.LOWEST_PRECEDENCE} so auth/security
+ * interceptors run first. Performs Phase 1 claiming and immediate replay before {@code @RequestBody} binding,
+ * and handles completion/cleanup in {@link #afterCompletion}.
  */
 public final class KvitteringHandlerInterceptor implements HandlerInterceptor {
 
@@ -73,14 +74,16 @@ public final class KvitteringHandlerInterceptor implements HandlerInterceptor {
             return true;
         }
 
-        String headerName = annotation.header().isBlank() ? properties.header() : annotation.header();
-        @Nullable String rawKey = request.getHeader(headerName);
+        String headerName = properties.header();
+        @Nullable String rawKey = readSingleHeader(request, headerName);
         if (rawKey == null) {
             if (annotation.required()) {
                 throw new InvalidIdempotencyKeyException(headerName + " header is required");
             }
             return true;
         }
+
+        rejectUnsupportedContentType(request);
 
         String parsedKey = IdempotencyKey.parseHeader(rawKey);
         String scope = scopeResolver.resolve(request, handlerMethod, annotation.scope());
@@ -112,13 +115,12 @@ public final class KvitteringHandlerInterceptor implements HandlerInterceptor {
         }
 
         ClaimResult.Claimed claimed = (ClaimResult.Claimed) result;
-        @Nullable AutoCloseable heartbeat = annotation.mode() == io.github.khopland.kvittering.IdempotencyMode.NON_TRANSACTIONAL
+        @Nullable AutoCloseable heartbeat = annotation.mode() == IdempotencyMode.NON_TRANSACTIONAL
                 ? kvittering.startLeaseHeartbeat(key, claimed.fenceToken(), properties.leaseDuration())
                 : null;
         ActiveClaim activeClaim =
                 new ActiveClaim(key, claimed.fenceToken(), ttl, annotation.mode(), response, heartbeat);
         request.setAttribute(ActiveClaim.REQUEST_ATTRIBUTE, activeClaim);
-        ActiveClaim.bind(activeClaim);
         return true;
     }
 
@@ -128,8 +130,8 @@ public final class KvitteringHandlerInterceptor implements HandlerInterceptor {
             HttpServletResponse response,
             Object handler,
             @Nullable Exception ex) {
-        ActiveClaim.clear();
         Object attr = request.getAttribute(ActiveClaim.REQUEST_ATTRIBUTE);
+        request.removeAttribute(ActiveClaim.REQUEST_ATTRIBUTE);
         if (!(attr instanceof ActiveClaim claim)) {
             return;
         }
@@ -138,29 +140,61 @@ public final class KvitteringHandlerInterceptor implements HandlerInterceptor {
             return;
         }
 
-        // If an unhandled exception occurred (e.g. validation or server error), release unless status says STORE.
+        // Never store a receipt if the handler itself was never invoked (e.g. a later interceptor or
+        // argument validation rejected the request).
+        if (!claim.wasHandlerInvoked()) {
+            releaseSafely(claim);
+            return;
+        }
+
         int status = response.getStatus();
         if (ex != null || responseClassifier.classify(status) == ResponseClassifier.Decision.RELEASE) {
             releaseSafely(claim);
             return;
         }
 
-        // Covers NON_TRANSACTIONAL completion, and TRANSACTIONAL cases where the controller method never ran
-        // (e.g., argument validation failed and an @ExceptionHandler mapped it to a cacheable status).
-        completeFromResponseWrapper(claim, response);
+        if (claim.mode() == IdempotencyMode.NON_TRANSACTIONAL) {
+            completeNonTransactional(claim, response);
+        } else {
+            // In TRANSACTIONAL mode, KvitteringInvocableHandlerMethod handles successful commits.
+            // Reaching here unhandled means the transaction rolled back (e.g. exception handled by @ExceptionHandler).
+            releaseSafely(claim);
+        }
     }
 
-    private void completeFromResponseWrapper(ActiveClaim claim, HttpServletResponse response) {
+    private void completeNonTransactional(ActiveClaim claim, HttpServletResponse response) {
         ContentCachingResponseWrapper wrapper =
                 WebUtils.getNativeResponse(response, ContentCachingResponseWrapper.class);
         byte[] body = wrapper != null ? wrapper.getContentAsByteArray() : new byte[0];
-        List<StoredHeader> headers = collectSafeHeaders(response);
+        List<StoredHeader> headers = claim.collectAddedHeaders(response, headerFilter);
         StoredResponse stored = new StoredResponse(response.getStatus(), response.getContentType(), headers, body);
         try {
             kvittering.complete(claim.key(), claim.fenceToken(), stored, claim.ttl());
+        } catch (ResponseTooLargeException e) {
+            // Never release after a successful non-transactional side effect: persist status + headers with empty body.
+            LOG.warn(
+                    "Non-transactional response body for {} ({} bytes) exceeds limit ({} bytes); "
+                            + "storing receipt with empty body to prevent duplicate execution",
+                    claim.key(),
+                    e.actualBytes(),
+                    e.maxBytes());
+            StoredResponse truncated = new StoredResponse(response.getStatus(), response.getContentType(), headers, new byte[0]);
+            try {
+                kvittering.complete(claim.key(), claim.fenceToken(), truncated, claim.ttl());
+            } catch (RuntimeException nested) {
+                LOG.error(
+                        "Failed to store fallback receipt for {} after side effect succeeded; "
+                                + "leaving claim locked until lease expiry: {}",
+                        claim.key(),
+                        nested.getMessage());
+            }
         } catch (RuntimeException e) {
-            LOG.warn("Failed to store non-transactional idempotency receipt for {}: {}", claim.key(), e.getMessage());
-            releaseSafely(claim);
+            // Do NOT release after a successful 2xx/3xx side effect — releasing would invite duplicate execution.
+            LOG.error(
+                    "Failed to store non-transactional receipt for {} after side effect succeeded; "
+                            + "leaving claim locked until lease expiry: {}",
+                    claim.key(),
+                    e.getMessage());
         }
     }
 
@@ -170,19 +204,6 @@ public final class KvitteringHandlerInterceptor implements HandlerInterceptor {
         } catch (RuntimeException e) {
             LOG.warn("Failed to release idempotency claim {}: {}", claim.key(), e.getMessage());
         }
-    }
-
-    private List<StoredHeader> collectSafeHeaders(HttpServletResponse response) {
-        List<StoredHeader> result = new ArrayList<>();
-        for (String name : response.getHeaderNames()) {
-            if (!headerFilter.shouldStore(name)) {
-                continue;
-            }
-            for (String value : response.getHeaders(name)) {
-                result.add(new StoredHeader(name, value));
-            }
-        }
-        return result;
     }
 
     private void writeReplay(HttpServletResponse response, StoredResponse stored) throws IOException {
@@ -207,9 +228,33 @@ public final class KvitteringHandlerInterceptor implements HandlerInterceptor {
         BoundedCachingRequestWrapper wrapper =
                 WebUtils.getNativeRequest(request, BoundedCachingRequestWrapper.class);
         if (wrapper != null) {
-            return wrapper.cachedBody();
+            return wrapper.cachedBody(properties.maxRequestBodyBytes());
         }
         return new byte[0];
+    }
+
+    private static @Nullable String readSingleHeader(HttpServletRequest request, String headerName) {
+        Enumeration<String> values = request.getHeaders(headerName);
+        if (values == null || !values.hasMoreElements()) {
+            return null;
+        }
+        String first = values.nextElement();
+        if (values.hasMoreElements()) {
+            throw new InvalidIdempotencyKeyException("Multiple " + headerName + " headers are not allowed");
+        }
+        return first;
+    }
+
+    private static void rejectUnsupportedContentType(HttpServletRequest request) {
+        @Nullable String contentType = request.getContentType();
+        if (contentType == null) {
+            return;
+        }
+        String lower = contentType.toLowerCase(Locale.ROOT);
+        if (lower.startsWith(MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+                || lower.startsWith("multipart/")) {
+            throw new UnsupportedIdempotentMediaTypeException(contentType);
+        }
     }
 
     private static RequestFingerprint computeFingerprint(
@@ -241,7 +286,7 @@ public final class KvitteringHandlerInterceptor implements HandlerInterceptor {
         return cached == NO_ANNOTATION ? null : (Idempotent) cached;
     }
 
-    private static Duration parseDuration(String raw, Duration fallback) {
+    static Duration parseDuration(String raw, Duration fallback) {
         if (raw.isBlank()) {
             return fallback;
         }

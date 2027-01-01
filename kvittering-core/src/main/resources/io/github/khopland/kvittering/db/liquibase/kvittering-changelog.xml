@@ -3,19 +3,30 @@
     xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
-                        https://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+                        https://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd"
+    logicalFilePath="io/github/khopland/kvittering/db/liquibase/kvittering-changelog.xml">
 
     <!--
       Kvittering's PostgreSQL schema.
-      Include this from your application's master Liquibase changelog with:
+      Include from your application's master Liquibase changelog with:
         <include file="io/github/khopland/kvittering/db/liquibase/kvittering-changelog.xml"/>
       and disable built-in migration (kvittering.auto-migrate=false).
-      To install into a custom schema, set the Liquibase property "kvittering.schema" before including
-      this changelog (or via Spring Boot: spring.liquibase.parameters.kvittering.schema=orders_idem).
+      To install into a custom lowercase schema, set the Liquibase property "kvittering.schema"
+      before including this changelog (e.g. spring.liquibase.parameters.kvittering.schema=orders_idem).
     -->
 
     <property name="kvittering.schema" value="kvittering"/>
 
-    <includeAll path="changes/" relativeToChangelogFile="true"/>
+    <changeSet id="kvittering-001-schema" author="kvittering" dbms="postgresql">
+        <sqlFile path="../R__kvittering_001_schema.sql"
+                 relativeToChangelogFile="true"
+                 splitStatements="false"
+                 stripComments="false"/>
+        <modifySql dbms="postgresql">
+            <replace replace="kvittering." with="${kvittering.schema}."/>
+            <replace replace="SCHEMA kvittering" with="SCHEMA ${kvittering.schema}"/>
+            <replace replace="nspname = 'kvittering'" with="nspname = '${kvittering.schema}'"/>
+        </modifySql>
+    </changeSet>
 
 </databaseChangeLog>

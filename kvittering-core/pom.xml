@@ -30,12 +30,5 @@
       <groupId>org.jspecify</groupId>
       <artifactId>jspecify</artifactId>
     </dependency>
-    <!-- Compile-only annotations referenced by pgjdbc's PGConnection -->
-    <dependency>
-      <groupId>org.checkerframework</groupId>
-      <artifactId>checker-qual</artifactId>
-      <version>4.5.0</version>
-      <scope>provided</scope>
-    </dependency>
   </dependencies>
 </project>

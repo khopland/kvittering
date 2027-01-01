@@ -20,11 +20,9 @@ public final class KvitteringHealthIndicator extends AbstractHealthIndicator {
         KvitteringHealth health = kvittering.health();
         switch (health.status()) {
             case UP -> builder.up();
-            case DEGRADED -> builder.status("DEGRADED");
             case DOWN -> builder.down();
         }
         builder.withDetail("inProgress", health.inProgress())
-                .withDetail("expiredInProgress", health.expiredInProgress())
-                .withDetail("listenConnected", health.listenConnected());
+                .withDetail("expiredInProgress", health.expiredInProgress());
     }
 }

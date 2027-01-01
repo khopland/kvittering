@@ -5,7 +5,7 @@ import java.util.Objects;
 import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 
-/** Read-only snapshot of a stored idempotency record, returned by {@link Kvittering#inspect(IdempotencyKey)}. */
+/** Read-only snapshot of a stored idempotency record, returned by {@link KvitteringAdmin#inspect(IdempotencyKey)}. */
 public record IdempotencyRecord(
         IdempotencyKey key,
         Status status,

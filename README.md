@@ -5,27 +5,27 @@
 Transactional HTTP idempotency for Java 21, Postgres and Spring Boot 4.
 
 *Kvittering* means "receipt" in Norwegian. Annotate a mutating Spring MVC endpoint with `@Idempotent`, and
-Kvittering stores the HTTP response in the **same Postgres transaction** as your domain writes, fences
-concurrent duplicates across multiple nodes, and replays the exact receipt on retries — with no Redis,
-no broker, and no extra service to run.
+Kvittering stores the exact HTTP response in the **same Postgres transaction** as your domain writes, fences
+concurrent duplicates across multiple nodes, and replays the receipt byte-for-byte on retries — with no Redis,
+no broker, and no extra connection pools to manage.
 
 Requires **Java 21+**, **Postgres 15+** and, for the starter, **Spring Boot 4**.
 
-- **Atomic with your writes.** In `TRANSACTIONAL` mode (the default), the stored receipt commits on the same
-  JDBC connection as your domain writes, Varde tasks, Tidemark events, or Budstikke invalidations. If a
-  stale node loses its lease before commit, the transaction rolls back instead of committing duplicate work.
-- **No connection held during waits or external I/O.** `OnConcurrent.WAIT` parks duplicate requests on
-  Postgres `LISTEN/NOTIFY` without holding a database connection. Use `IdempotencyMode.NON_TRANSACTIONAL`
-  (with automatic lease heartbeats) for handlers that call external HTTP APIs.
-- **Works with Flyway, Liquibase, or built-in migrations.** One SQL source of truth under
-  `io/github/khopland/kvittering/db/`, with a ready-to-include Liquibase changelog and Flyway classpath
-  location (including custom schema support).
-- **Standards-aligned HTTP.** Supports both plain and RFC 8941 structured-field `Idempotency-Key` headers,
-  SHA-256 request fingerprinting (`422` on mismatch), `409 Conflict` with `Retry-After` for concurrent
-  in-flight calls, and RFC 9457 `ProblemDetail` responses.
-- **Safe by default.** Keys are scoped by authenticated principal + HTTP method + route pattern so one user
-  can never replay another user's response. Sensitive/hop-by-hop headers (`Set-Cookie`, `Authorization`,
-  `Live-Token`, etc.) are never stored or replayed.
+- **Atomic with your writes.** In `TRANSACTIONAL` mode (the default), Spring MVC runs the controller and
+  serializes the response inside a single database transaction, then Kvittering writes the fenced receipt on
+  the **same JDBC connection** before commit. Domain writes, Varde tasks, Tidemark events, and the HTTP
+  receipt all commit or roll back together.
+- **Byte-for-byte replay fidelity.** Captures the actual status, headers, and bytes written by Spring MVC
+  (`ResponseEntity`, `ProblemDetail`, `void`, `String` with `produces`, `@JsonView`, `ResponseBodyAdvice`).
+- **Zero interference with other endpoints.** Non-idempotent requests (including async, streaming, and large
+  uploads) pass straight through untouched.
+- **Works with Flyway, Liquibase, or built-in migrations.** Ships a repeatable Flyway migration
+  (`R__kvittering_001_schema.sql`, zero `V1__` clashes) and a single Liquibase changelog with custom-schema
+  support, ordered automatically with `@DependsOnDatabaseInitialization`.
+- **Standards-aligned HTTP & safe by default.** Strict `Idempotency-Key` parsing (plain ASCII tokens and
+  RFC 8941 quoted strings), SHA-256 request fingerprinting (`422`), `409 Conflict` + `Retry-After` (or
+  `OnConcurrent.WAIT`), RFC 9457 `ProblemDetail` errors, principal+route scoping, and automatic stripping of
+  CORS, filter, cookie, and credential headers.
 
 ## Quick start (Spring Boot)
 
@@ -77,11 +77,11 @@ public class OrderController {
 Disable built-in migration (`kvittering.auto-migrate=false`) and point your migration tool at Kvittering:
 
 - **Flyway:** add `classpath:io/github/khopland/kvittering/db` (`KvitteringSchema.FLYWAY_LOCATION`) to
-  `spring.flyway.locations` (or wrap `KvitteringSchema.scripts("my_schema")` for a custom schema).
+  `spring.flyway.locations` (repeatable `R__` migration — never collides with your `V1__` scripts).
 - **Liquibase:** include `io/github/khopland/kvittering/db/liquibase/kvittering-changelog.xml`
   (`KvitteringSchema.LIQUIBASE_CHANGELOG`), optionally setting `spring.liquibase.parameters.kvittering.schema`.
 
-See [Configuration & Schema Migration](docs/configuration.md) for full details.
+See [Configuration & Schema Migration](docs/configuration.md) for custom-schema examples and all properties.
 
 ### Without Spring
 
@@ -108,15 +108,15 @@ try (Kvittering kvittering = Kvittering.builder(dataSource).build()) {
 | Module | What it is |
 | --- | --- |
 | `kvittering-bom` | Aligns versions across modules |
-| `kvittering-core` | Postgres engine, fencing, fingerprinting, `LISTEN/NOTIFY` waiter, `KvitteringAdmin`, Flyway/Liquibase DDL |
+| `kvittering-core` | Postgres engine, fencing, fingerprinting, `KvitteringAdmin`, Flyway/Liquibase DDL |
 | `kvittering-micrometer` | Micrometer counters, wait timer, response size summary, and cached gauges |
-| `kvittering-spring-boot-starter` | `@Idempotent`, Spring MVC & transactional AOP integration, `ProblemDetail` errors, health & metrics auto-config |
+| `kvittering-spring-boot-starter` | `@Idempotent`, `KvitteringHandlerAdapter`, `ProblemDetail` errors, health & metrics auto-config |
 | `kvittering-test` | Embedded Postgres (`TestDatabase`), `MutableClock`, and `KvitteringExtension` for JUnit 6 |
 
 ## Documentation
 
 - [Configuration & Schema Migration](docs/configuration.md): Flyway, Liquibase, properties, Micrometer, `KvitteringAdmin`
-- [Guarantees](docs/guarantees.md): exact delivery, atomicity, fencing and failure semantics
+- [Guarantees](docs/guarantees.md): atomicity, fencing, failure semantics, and deliberate limits
 
 ## Build
 

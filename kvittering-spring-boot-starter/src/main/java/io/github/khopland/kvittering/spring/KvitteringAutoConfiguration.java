@@ -3,16 +3,11 @@ package io.github.khopland.kvittering.spring;
 import io.github.khopland.kvittering.Kvittering;
 import io.github.khopland.kvittering.KvitteringAdmin;
 import io.github.khopland.kvittering.KvitteringObserver;
-import java.lang.reflect.Method;
 import java.time.Clock;
 import java.util.List;
 import javax.sql.DataSource;
-import org.jspecify.annotations.Nullable;
-import org.springframework.aop.Advisor;
-import org.springframework.aop.support.StaticMethodMatcherPointcutAdvisor;
 import org.springframework.beans.factory.BeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.config.BeanDefinition;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -20,29 +15,29 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
+import org.springframework.boot.webmvc.autoconfigure.WebMvcRegistrations;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.Role;
 import org.springframework.core.Ordered;
-import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.web.servlet.DispatcherServlet;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerAdapter;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
-/** Spring Boot 4 auto-configuration for Kvittering core and {@link Idempotent} Spring MVC support. */
+/**
+ * Spring Boot 4 auto-configuration for Kvittering core and {@link Idempotent} Spring MVC support.
+ */
 @AutoConfiguration(
+        beforeName = "org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration",
         afterName = {
             "org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration",
             "org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration",
             "org.springframework.boot.transaction.autoconfigure.TransactionAutoConfiguration",
             "org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration",
-            "org.springframework.boot.autoconfigure.flyway.FlywayAutoConfiguration",
             "org.springframework.boot.liquibase.autoconfigure.LiquibaseAutoConfiguration",
-            "org.springframework.boot.autoconfigure.liquibase.LiquibaseAutoConfiguration",
-            "org.springframework.boot.jackson.autoconfigure.JacksonAutoConfiguration",
-            "org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration",
             "io.github.khopland.kvittering.spring.KvitteringMetricsAutoConfiguration"
         })
 @ConditionalOnBean(DataSource.class)
@@ -56,6 +51,7 @@ public class KvitteringAutoConfiguration {
     }
 
     @Bean(initMethod = "start", destroyMethod = "close")
+    @DependsOnDatabaseInitialization
     @ConditionalOnMissingBean
     Kvittering kvittering(
             KvitteringProperties properties,
@@ -68,16 +64,11 @@ public class KvitteringAutoConfiguration {
                 .schema(properties.schema())
                 .clock(clockProvider.getIfAvailable(Clock::systemUTC))
                 .autoMigrate(properties.autoMigrate())
-                .verifySchema(properties.verifySchema())
                 .defaultTtl(properties.defaultTtl())
                 .leaseDuration(properties.leaseDuration())
                 .defaultWaitTimeout(properties.defaultWaitTimeout())
                 .sweepInterval(properties.sweepInterval())
-                .sweepBatchSize(properties.sweepBatchSize())
-                .compressionThresholdBytes(properties.compressionThresholdBytes())
                 .maxResponseBodyBytes(properties.maxResponseBodyBytes())
-                .notifyChannel(properties.notifyChannel())
-                .enableListenNotify(properties.enableListenNotify())
                 .observer(KvitteringObserver.composite(observerList))
                 .build();
     }
@@ -107,31 +98,14 @@ public class KvitteringAutoConfiguration {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(name = "tools.jackson.databind.ObjectMapper")
-    static class JacksonSerializerConfiguration {
-        @Bean
-        @ConditionalOnMissingBean
-        ResponseBodySerializer kvitteringJacksonResponseBodySerializer(
-                ObjectProvider<tools.jackson.databind.ObjectMapper> objectMapperProvider) {
-            return new DefaultResponseBodySerializer(objectMapperProvider.getIfAvailable());
-        }
-    }
-
-    @Bean
-    @ConditionalOnMissingBean
-    ResponseBodySerializer kvitteringFallbackResponseBodySerializer() {
-        return new DefaultResponseBodySerializer(null);
-    }
-
-    @Configuration(proxyBeanMethods = false)
     @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
-    @ConditionalOnClass(DispatcherServlet.class)
+    @ConditionalOnClass({DispatcherServlet.class, WebMvcRegistrations.class})
     static class WebMvcConfiguration {
 
         @Bean
         @ConditionalOnMissingBean
         KvitteringRequestFilter kvitteringRequestFilter(KvitteringProperties properties) {
-            return new KvitteringRequestFilter(properties.maxRequestBodyBytes());
+            return new KvitteringRequestFilter(properties.header());
         }
 
         @Bean
@@ -151,74 +125,44 @@ public class KvitteringAutoConfiguration {
             return new WebMvcConfigurer() {
                 @Override
                 public void addInterceptors(InterceptorRegistry registry) {
-                    registry.addInterceptor(interceptor);
+                    // Run after auth/security interceptors so rejected requests are never cached or bypassed.
+                    registry.addInterceptor(interceptor).order(Ordered.LOWEST_PRECEDENCE);
                 }
             };
         }
 
         @Bean
-        @Role(BeanDefinition.ROLE_INFRASTRUCTURE)
-        static Advisor kvitteringMethodAdvisor(
+        @ConditionalOnMissingBean(WebMvcRegistrations.class)
+        WebMvcRegistrations kvitteringWebMvcRegistrations(
                 ObjectProvider<Kvittering> kvitteringProvider,
-                KvitteringProperties properties,
-                BeanFactory beanFactory,
                 ObjectProvider<PlatformTransactionManager> transactionManagerProvider,
-                ObjectProvider<ResponseBodySerializer> bodySerializerProvider,
                 ObjectProvider<ResponseClassifier> responseClassifierProvider,
-                ObjectProvider<HeaderFilter> headerFilterProvider) {
-            org.aopalliance.intercept.MethodInterceptor lazyDelegate = new org.aopalliance.intercept.MethodInterceptor() {
-                private volatile @Nullable KvitteringMethodInterceptor delegate;
-
+                ObjectProvider<HeaderFilter> headerFilterProvider,
+                KvitteringProperties properties,
+                BeanFactory beanFactory) {
+            return new WebMvcRegistrations() {
                 @Override
-                public @Nullable Object invoke(
-                        org.aopalliance.intercept.MethodInvocation invocation) throws Throwable {
-                    KvitteringMethodInterceptor interceptor = this.delegate;
-                    if (interceptor == null) {
-                        PlatformTransactionManager txManager = transactionManagerProvider.getIfAvailable();
-                        if (txManager == null) {
-                            return invocation.proceed();
-                        }
-                        synchronized (this) {
-                            interceptor = this.delegate;
-                            if (interceptor == null) {
-                                interceptor = new KvitteringMethodInterceptor(
-                                        kvitteringProvider.getObject(),
-                                        resolveDataSource(properties, beanFactory),
-                                        txManager,
-                                        bodySerializerProvider.getObject(),
-                                        responseClassifierProvider.getObject(),
-                                        headerFilterProvider.getObject());
-                                this.delegate = interceptor;
-                            }
-                        }
-                    }
-                    return interceptor.invoke(invocation);
+                public RequestMappingHandlerAdapter getRequestMappingHandlerAdapter() {
+                    return new KvitteringHandlerAdapter(
+                            kvitteringProvider,
+                            transactionManagerProvider,
+                            responseClassifierProvider,
+                            headerFilterProvider,
+                            resolveDataSource(properties, beanFactory));
                 }
             };
-            StaticMethodMatcherPointcutAdvisor advisor = new StaticMethodMatcherPointcutAdvisor(lazyDelegate) {
-                @Override
-                public boolean matches(Method method, Class<?> targetClass) {
-                    return AnnotatedElementUtils.hasAnnotation(method, Idempotent.class);
-                }
-            };
-            // Run outside @Transactional (LOWEST_PRECEDENCE) so our transaction starts first and stays open
-            // while serializing and committing the idempotency receipt on the same JDBC connection.
-            advisor.setOrder(Ordered.LOWEST_PRECEDENCE - 100);
-            return advisor;
         }
 
         @Bean
         KvitteringEndpointValidator kvitteringEndpointValidator(
-                ObjectProvider<RequestMappingHandlerMapping> handlerMappings) {
-            return new KvitteringEndpointValidator(handlerMappings);
+                ObjectProvider<RequestMappingHandlerMapping> handlerMappings,
+                ObjectProvider<RequestMappingHandlerAdapter> handlerAdapters,
+                ObjectProvider<PlatformTransactionManager> transactionManagers) {
+            return new KvitteringEndpointValidator(handlerMappings, handlerAdapters, transactionManagers);
         }
 
         @Bean
         @ConditionalOnMissingBean
-        @ConditionalOnProperty(
-                name = "kvittering.problem-details-enabled",
-                havingValue = "true",
-                matchIfMissing = true)
         KvitteringExceptionHandler kvitteringExceptionHandler(Kvittering kvittering) {
             return new KvitteringExceptionHandler(kvittering);
         }

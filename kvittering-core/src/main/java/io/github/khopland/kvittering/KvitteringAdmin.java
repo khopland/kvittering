@@ -3,6 +3,7 @@ package io.github.khopland.kvittering;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.IntConsumer;
 
 /**
  * Operational / administrative queries and interventions on the Kvittering Postgres store.
@@ -10,18 +11,12 @@ import java.util.Optional;
 public final class KvitteringAdmin {
 
     private final PostgresIdempotencyStore store;
-    private final CompletionNotifier notifier;
-    private final KvitteringObserver observer;
+    private final IntConsumer onSwept;
     private final int sweepBatchSize;
 
-    KvitteringAdmin(
-            PostgresIdempotencyStore store,
-            CompletionNotifier notifier,
-            KvitteringObserver observer,
-            int sweepBatchSize) {
+    KvitteringAdmin(PostgresIdempotencyStore store, IntConsumer onSwept, int sweepBatchSize) {
         this.store = Objects.requireNonNull(store, "store");
-        this.notifier = Objects.requireNonNull(notifier, "notifier");
-        this.observer = Objects.requireNonNull(observer, "observer");
+        this.onSwept = Objects.requireNonNull(onSwept, "onSwept");
         this.sweepBatchSize = sweepBatchSize;
     }
 
@@ -29,40 +24,32 @@ public final class KvitteringAdmin {
         return store.inspect(key);
     }
 
-    public List<IdempotencyRecord> listInProgress(int limit) {
+    public List<IdempotencySummary> listInProgress(int limit) {
         return store.listInProgress(limit);
     }
 
-    public List<IdempotencyRecord> listExpiredInProgress(int limit) {
+    public List<IdempotencySummary> listExpiredInProgress(int limit) {
         return store.listExpiredInProgress(limit);
     }
 
-    public List<IdempotencyRecord> listRecent(int limit) {
+    public List<IdempotencySummary> listRecent(int limit) {
         return store.listRecent(limit);
     }
 
     /**
      * Unconditionally deletes an {@code IN_PROGRESS} record (ignoring fence token) so a stuck request can be
-     * retried immediately, and notifies waiting nodes.
+     * retried immediately.
      */
     public boolean forceUnlock(IdempotencyKey key) {
-        boolean deleted = store.forceUnlock(key);
-        if (deleted) {
-            notifier.notifyChange(key);
-        }
-        return deleted;
+        return store.forceUnlock(key);
     }
 
     /** Deletes a record regardless of status ({@code IN_PROGRESS} or {@code COMPLETED}). */
     public boolean delete(IdempotencyKey key) {
-        boolean deleted = store.forceDelete(key);
-        if (deleted) {
-            notifier.notifyChange(key);
-        }
-        return deleted;
+        return store.forceDelete(key);
     }
 
-    /** Drains all expired {@code COMPLETED} rows in bounded batches and returns the total removed. */
+    /** Drains all expired records in bounded batches and returns the total removed. */
     public int purgeExpired() {
         int total = 0;
         int deleted;
@@ -71,7 +58,7 @@ public final class KvitteringAdmin {
             total += deleted;
         } while (deleted == sweepBatchSize);
         if (total > 0) {
-            observer.onSwept(total);
+            onSwept.accept(total);
         }
         return total;
     }

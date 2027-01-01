@@ -11,8 +11,9 @@ import java.lang.annotation.Target;
 /**
  * Marks a Spring MVC controller handler method as idempotent using Postgres-backed receipts.
  *
- * <p>In the default {@link IdempotencyMode#TRANSACTIONAL} mode, the handler runs inside a database
- * transaction and the completed receipt commits on the same JDBC connection as domain writes.
+ * <p>In the default {@link IdempotencyMode#TRANSACTIONAL} mode, the handler and Spring MVC response
+ * serialization run inside a database transaction, and the completed receipt commits on the same JDBC
+ * connection as domain writes.
  */
 @Target(ElementType.METHOD)
 @Retention(RetentionPolicy.RUNTIME)
@@ -20,14 +21,9 @@ import java.lang.annotation.Target;
 public @interface Idempotent {
 
     /**
-     * Request header carrying the idempotency key. Empty falls back to {@code kvittering.header}
-     * (default {@code Idempotency-Key}).
-     */
-    String header() default "";
-
-    /**
-     * Whether the header is required. When {@code true}, requests missing the header fail with 400 Bad Request;
-     * when {@code false}, requests without the header pass through without idempotency tracking.
+     * Whether the configured idempotency header ({@code kvittering.header}, default {@code Idempotency-Key})
+     * is required. When {@code true}, requests missing the header fail with 400 Bad Request; when {@code false},
+     * requests without the header pass through without idempotency tracking.
      */
     boolean required() default true;
 

@@ -4,7 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.khopland.kvittering.ClaimResult;
 import io.github.khopland.kvittering.IdempotencyKey;
-import io.github.khopland.kvittering.IdempotencyRecord;
+import io.github.khopland.kvittering.IdempotencySummary;
 import io.github.khopland.kvittering.Kvittering;
 import io.github.khopland.kvittering.KvitteringAdmin;
 import io.github.khopland.kvittering.OnConcurrent;
@@ -26,7 +26,7 @@ class KvitteringAdminAndHeartbeatTest {
     final KvitteringExtension ext = new KvitteringExtension();
 
     @Test
-    void adminListsInspectsForceUnlocksDeletesAndPurgesExpired() throws Exception {
+    void adminListsSummariesForceUnlocksDeletesAndPurgesExpired() throws Exception {
         Kvittering kv = ext.kvittering();
         KvitteringAdmin admin = kv.admin();
 
@@ -41,13 +41,13 @@ class KvitteringAdminAndHeartbeatTest {
         ClaimResult.Claimed doneClaim = (ClaimResult.Claimed) kv.claim(done, fp, Duration.ofSeconds(30), Duration.ofMinutes(5));
         kv.complete(done, doneClaim.fenceToken(), StoredResponse.okJson("{\"done\":true}"), Duration.ofMinutes(5));
 
-        assertThat(admin.listInProgress(10)).extracting(r -> r.key().key())
+        assertThat(admin.listInProgress(10)).extracting(s -> s.key().key())
                 .containsExactly("k-stuck", "k-active");
-        assertThat(admin.listExpiredInProgress(10)).extracting(r -> r.key().key())
+        assertThat(admin.listExpiredInProgress(10)).extracting(s -> s.key().key())
                 .containsExactly("k-stuck");
         assertThat(admin.listRecent(10)).hasSize(3);
 
-        // Force-unlock wakes a WAIT caller and lets it claim immediately
+        // Force-unlock allows a WAIT caller to claim promptly
         try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
             Future<ClaimResult> waiter = exec.submit(() -> kv.claimOrWait(
                     active, fp, Duration.ofSeconds(30), Duration.ofHours(1), OnConcurrent.WAIT, Duration.ofSeconds(5)));
@@ -57,18 +57,16 @@ class KvitteringAdminAndHeartbeatTest {
             assertThat(waiter.get(5, TimeUnit.SECONDS)).isInstanceOf(ClaimResult.Claimed.class);
         }
 
-        // Delete removes arbitrary key
         assertThat(admin.delete(stuck)).isTrue();
         assertThat(admin.inspect(stuck)).isEmpty();
 
-        // Advance past TTL and purgeExpired removes expired COMPLETED record
         ext.advanceClock(Duration.ofMinutes(6));
         assertThat(admin.purgeExpired()).isEqualTo(1);
         assertThat(admin.inspect(done)).isEmpty();
     }
 
     @Test
-    void leaseHeartbeatExtendsLeaseWhileRunning() throws Exception {
+    void leaseHeartbeatRunsOnDedicatedVirtualThreadAndExtendsLease() throws Exception {
         Kvittering kv = ext.kvittering();
         IdempotencyKey key = IdempotencyKey.of("scope", "k-hb");
         RequestFingerprint fp = RequestFingerprint.ofPayload("slow");
@@ -77,12 +75,11 @@ class KvitteringAdminAndHeartbeatTest {
         Instant initialLease = claimed.leaseUntil();
 
         try (AutoCloseable hb = kv.startLeaseHeartbeat(key, claimed.fenceToken(), Duration.ofMillis(300))) {
-            // Advance logical clock so heartbeat writes a later lease_until
             ext.advanceClock(Duration.ofSeconds(5));
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
             Instant updatedLease = initialLease;
             while (System.nanoTime() < deadline && !updatedLease.isAfter(initialLease)) {
-                List<IdempotencyRecord> rows = kv.admin().listInProgress(5);
+                List<IdempotencySummary> rows = kv.admin().listInProgress(5);
                 if (!rows.isEmpty() && rows.get(0).leaseUntil() != null) {
                     updatedLease = rows.get(0).leaseUntil();
                 }

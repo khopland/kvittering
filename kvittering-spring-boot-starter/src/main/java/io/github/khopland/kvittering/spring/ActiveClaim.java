@@ -2,24 +2,31 @@ package io.github.khopland.kvittering.spring;
 
 import io.github.khopland.kvittering.IdempotencyKey;
 import io.github.khopland.kvittering.IdempotencyMode;
+import io.github.khopland.kvittering.StoredHeader;
 import jakarta.servlet.http.HttpServletResponse;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.Nullable;
 
-/** Request-scoped state passed from {@link KvitteringHandlerInterceptor} to {@link KvitteringMethodInterceptor}. */
+/** Request-attribute state shared between {@link KvitteringHandlerInterceptor} and {@link KvitteringInvocableHandlerMethod}. */
 final class ActiveClaim {
 
     static final String REQUEST_ATTRIBUTE = ActiveClaim.class.getName();
-    private static final ThreadLocal<@Nullable ActiveClaim> CURRENT = new ThreadLocal<>();
 
     private final IdempotencyKey key;
     private final UUID fenceToken;
     private final Duration ttl;
     private final IdempotencyMode mode;
-    private final HttpServletResponse response;
+    private final Map<String, Integer> preExistingHeaderCounts;
     private final @Nullable AutoCloseable leaseHeartbeat;
+    private final AtomicBoolean handlerInvoked = new AtomicBoolean();
     private final AtomicBoolean handled = new AtomicBoolean();
 
     ActiveClaim(
@@ -33,20 +40,8 @@ final class ActiveClaim {
         this.fenceToken = fenceToken;
         this.ttl = ttl;
         this.mode = mode;
-        this.response = response;
+        this.preExistingHeaderCounts = snapshotHeaders(response);
         this.leaseHeartbeat = leaseHeartbeat;
-    }
-
-    static void bind(ActiveClaim claim) {
-        CURRENT.set(claim);
-    }
-
-    static @Nullable ActiveClaim current() {
-        return CURRENT.get();
-    }
-
-    static void clear() {
-        CURRENT.remove();
     }
 
     IdempotencyKey key() {
@@ -65,8 +60,12 @@ final class ActiveClaim {
         return mode;
     }
 
-    HttpServletResponse response() {
-        return response;
+    void markHandlerInvoked() {
+        handlerInvoked.set(true);
+    }
+
+    boolean wasHandlerInvoked() {
+        return handlerInvoked.get();
     }
 
     boolean markHandled() {
@@ -86,5 +85,36 @@ final class ActiveClaim {
                 // Best-effort heartbeat shutdown
             }
         }
+    }
+
+    /**
+     * Collects only safe headers that were added after {@code preHandle} (excluding headers already added
+     * by servlet filters such as CORS or request-ID filters).
+     */
+    List<StoredHeader> collectAddedHeaders(HttpServletResponse response, HeaderFilter headerFilter) {
+        List<StoredHeader> result = new ArrayList<>();
+        for (String name : response.getHeaderNames()) {
+            if (!headerFilter.shouldStore(name)) {
+                continue;
+            }
+            int skipCount = preExistingHeaderCounts.getOrDefault(name.toLowerCase(Locale.ROOT), 0);
+            Collection<String> values = response.getHeaders(name);
+            int idx = 0;
+            for (String value : values) {
+                if (idx++ < skipCount) {
+                    continue;
+                }
+                result.add(new StoredHeader(name, value));
+            }
+        }
+        return result;
+    }
+
+    private static Map<String, Integer> snapshotHeaders(HttpServletResponse response) {
+        Map<String, Integer> counts = new HashMap<>();
+        for (String name : response.getHeaderNames()) {
+            counts.put(name.toLowerCase(Locale.ROOT), response.getHeaders(name).size());
+        }
+        return Map.copyOf(counts);
     }
 }

@@ -60,7 +60,9 @@ import org.springframework.web.context.support.AnnotationConfigWebApplicationCon
         },
         properties = {
             "kvittering.sweep-interval=0s",
-            "kvittering.max-request-body-bytes=1024"
+            "kvittering.max-request-body-bytes=1024",
+            "spring.flyway.enabled=false",
+            "spring.liquibase.enabled=false"
         })
 @AutoConfigureMockMvc
 class KvitteringSpringBootIntegrationTest {
@@ -140,7 +142,7 @@ class KvitteringSpringBootIntegrationTest {
 
         // Domain write rolled back AND idempotency lock released
         assertThat(orderCount()).isZero();
-        assertThat(kvittering.inspect(IdempotencyKey.of("anonymous:POST:/api/orders", "ord-fail"))).isEmpty();
+        assertThat(kvittering.admin().inspect(IdempotencyKey.of("anonymous:POST:/api/orders", "ord-fail"))).isEmpty();
 
         // Retry with the exact same key now succeeds
         mockMvc.perform(post("/api/orders")
@@ -346,14 +348,63 @@ class KvitteringSpringBootIntegrationTest {
     }
 
     @Test
-    void endpointValidatorRejectsIdempotentOnGetMapping() {
+    void endpointValidatorRejectsSafeMethodsUnrestrictedMappingsAsyncTypesAndInvalidDurations() {
+        assertValidatorFails(InvalidGetController.class, "@Idempotent must not be used on safe HTTP method GET");
+        assertValidatorFails(InvalidUnrestrictedController.class, "requires an explicit mutating HTTP method");
+        assertValidatorFails(InvalidAsyncController.class, "does not support async or streaming return type");
+        assertValidatorFails(InvalidStreamingController.class, "does not support async or streaming return type");
+        assertValidatorFails(InvalidTtlController.class, "Invalid @Idempotent ttl duration");
+    }
+
+    @Test
+    void transactionalEndpointRejectsMismatchedDataSourceBeforeRunningHandler() throws Exception {
+        // C3 regression: if PlatformTransactionManager does not manage Kvittering's DataSource,
+        // fail before handler code runs so a receipt can never autocommit separately from domain writes.
+        try (TestDatabase otherDb = TestDatabase.create()) {
+            var txManager = new org.springframework.jdbc.datasource.DataSourceTransactionManager(otherDb.dataSource());
+            var method = TestOrderController.class.getMethod("createOptional", CreateOrder.class);
+            var hm = new org.springframework.web.method.HandlerMethod(controller, method);
+            var invocable = new KvitteringInvocableHandlerMethod(
+                    hm,
+                    new org.springframework.beans.factory.support.StaticListableBeanFactory(
+                            java.util.Map.of("k", kvittering)).getBeanProvider(Kvittering.class),
+                    new org.springframework.beans.factory.support.StaticListableBeanFactory(
+                            java.util.Map.of("tm", txManager)).getBeanProvider(
+                                    org.springframework.transaction.PlatformTransactionManager.class),
+                    new org.springframework.beans.factory.support.StaticListableBeanFactory(
+                            java.util.Map.of("c", new DefaultResponseClassifier(false))).getBeanProvider(ResponseClassifier.class),
+                    new org.springframework.beans.factory.support.StaticListableBeanFactory(
+                            java.util.Map.of("h", new DefaultHeaderFilter())).getBeanProvider(HeaderFilter.class),
+                    DB.dataSource());
+
+            var mockReq = new org.springframework.mock.web.MockHttpServletRequest("POST", "/api/orders/optional");
+            var mockRes = new org.springframework.web.util.ContentCachingResponseWrapper(
+                    new org.springframework.mock.web.MockHttpServletResponse());
+            ActiveClaim claim = new ActiveClaim(
+                    IdempotencyKey.of("scope", "c3-key"),
+                    java.util.UUID.randomUUID(),
+                    Duration.ofHours(1),
+                    IdempotencyMode.TRANSACTIONAL,
+                    mockRes,
+                    null);
+            mockReq.setAttribute(ActiveClaim.REQUEST_ATTRIBUTE, claim);
+
+            assertThatThrownBy(() -> invocable.invokeAndHandle(
+                            new org.springframework.web.context.request.ServletWebRequest(mockReq, mockRes),
+                            new org.springframework.web.method.support.ModelAndViewContainer()))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("does not manage Kvittering's DataSource");
+            assertThat(controller.invocations()).isZero();
+        }
+    }
+
+    private static void assertValidatorFails(Class<?> controllerClass, String expectedMessage) {
         try (AnnotationConfigWebApplicationContext ctx = new AnnotationConfigWebApplicationContext()) {
             ctx.setServletContext(new MockServletContext());
-            ctx.register(InvalidGetController.class);
+            ctx.register(controllerClass);
             ctx.register(org.springframework.web.servlet.config.annotation.DelegatingWebMvcConfiguration.class);
             ctx.register(KvitteringEndpointValidator.class);
-            assertThatThrownBy(ctx::refresh)
-                    .hasMessageContaining("@Idempotent must not be used on safe HTTP method GET");
+            assertThatThrownBy(ctx::refresh).hasMessageContaining(expectedMessage);
         }
     }
 
@@ -469,6 +520,42 @@ class KvitteringSpringBootIntegrationTest {
     static class InvalidGetController {
         @GetMapping("/bad")
         @Idempotent
+        public String bad() {
+            return "nope";
+        }
+    }
+
+    @RestController
+    static class InvalidUnrestrictedController {
+        @RequestMapping("/unrestricted")
+        @Idempotent
+        public String bad() {
+            return "nope";
+        }
+    }
+
+    @RestController
+    static class InvalidAsyncController {
+        @PostMapping("/async")
+        @Idempotent
+        public java.util.concurrent.CompletableFuture<String> bad() {
+            return java.util.concurrent.CompletableFuture.completedFuture("nope");
+        }
+    }
+
+    @RestController
+    static class InvalidStreamingController {
+        @PostMapping("/stream")
+        @Idempotent
+        public org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody bad() {
+            return out -> {};
+        }
+    }
+
+    @RestController
+    static class InvalidTtlController {
+        @PostMapping("/bad-ttl")
+        @Idempotent(ttl = "not-a-duration")
         public String bad() {
             return "nope";
         }

@@ -5,11 +5,10 @@ INSERT INTO {{schema}}.record (
     fence_token,
     attempt,
     request_fingerprint,
-    body_encoding,
     created_at,
     started_at,
     lease_until,
     expires_at
 )
-VALUES (?, ?, 'IN_PROGRESS', ?, 1, ?, 'IDENTITY', ?, ?, ?, ?)
+VALUES (?, ?, 'IN_PROGRESS', ?, 1, ?, ?, ?, ?, ?)
 ON CONFLICT (scope, idempotency_key) DO NOTHING

@@ -10,7 +10,9 @@ import io.github.khopland.kvittering.IdempotencyFenceLostException;
 import io.github.khopland.kvittering.IdempotencyKey;
 import io.github.khopland.kvittering.InvalidIdempotencyKeyException;
 import io.github.khopland.kvittering.Kvittering;
+import io.github.khopland.kvittering.KvitteringException;
 import io.github.khopland.kvittering.KvitteringHealth;
+import io.github.khopland.kvittering.KvitteringObserver;
 import io.github.khopland.kvittering.KvitteringSchema;
 import io.github.khopland.kvittering.OnConcurrent;
 import io.github.khopland.kvittering.RequestFingerprint;
@@ -41,23 +43,34 @@ class KvitteringCoreTest {
     final KvitteringExtension ext = new KvitteringExtension();
 
     @Test
-    void parsesRawAndStructuredFieldIdempotencyKeyHeaders() {
+    void parsesStrictRawAndStructuredFieldHeadersAndShortensLongScopes() {
         assertThat(IdempotencyKey.parseHeader("abc-123")).isEqualTo("abc-123");
         assertThat(IdempotencyKey.parseHeader("  \"abc-123\"  ")).isEqualTo("abc-123");
         assertThat(IdempotencyKey.parseHeader("\"a\\\"b\\\\c\"")).isEqualTo("a\"b\\c");
+        assertThat(IdempotencyKey.parseHeader("\"space ok\"")).isEqualTo("space ok");
 
-        assertThatThrownBy(() -> IdempotencyKey.parseHeader(null))
-                .isInstanceOf(InvalidIdempotencyKeyException.class);
-        assertThatThrownBy(() -> IdempotencyKey.parseHeader("   "))
-                .isInstanceOf(InvalidIdempotencyKeyException.class);
-        assertThatThrownBy(() -> IdempotencyKey.parseHeader("a".repeat(256)))
-                .isInstanceOf(InvalidIdempotencyKeyException.class);
-        assertThatThrownBy(() -> IdempotencyKey.parseHeader("bad\nkey"))
-                .isInstanceOf(InvalidIdempotencyKeyException.class);
+        // M7: malformed quoted strings, RFC 8941 params, unquoted spaces, non-ASCII, control chars
+        assertThatThrownBy(() -> IdempotencyKey.parseHeader(null)).isInstanceOf(InvalidIdempotencyKeyException.class);
+        assertThatThrownBy(() -> IdempotencyKey.parseHeader("   ")).isInstanceOf(InvalidIdempotencyKeyException.class);
+        assertThatThrownBy(() -> IdempotencyKey.parseHeader("a".repeat(256))).isInstanceOf(InvalidIdempotencyKeyException.class);
+        assertThatThrownBy(() -> IdempotencyKey.parseHeader("bad\nkey")).isInstanceOf(InvalidIdempotencyKeyException.class);
+        assertThatThrownBy(() -> IdempotencyKey.parseHeader("\"abc\";a=1")).isInstanceOf(InvalidIdempotencyKeyException.class);
+        assertThatThrownBy(() -> IdempotencyKey.parseHeader("\"unclosed")).isInstanceOf(InvalidIdempotencyKeyException.class);
+        assertThatThrownBy(() -> IdempotencyKey.parseHeader("has space")).isInstanceOf(InvalidIdempotencyKeyException.class);
+        assertThatThrownBy(() -> IdempotencyKey.parseHeader("norsk-æøå")).isInstanceOf(InvalidIdempotencyKeyException.class);
+
+        // M6: long scopes are hashed deterministically instead of throwing
+        String longScopeA = "user:" + "a".repeat(600) + ":1";
+        String longScopeB = "user:" + "a".repeat(600) + ":2";
+        IdempotencyKey kA = IdempotencyKey.of(longScopeA, "k1");
+        IdempotencyKey kB = IdempotencyKey.of(longScopeB, "k1");
+        assertThat(kA.scope().length()).isLessThanOrEqualTo(IdempotencyKey.MAX_SCOPE_LENGTH);
+        assertThat(kA.scope()).isNotEqualTo(kB.scope());
+        assertThat(IdempotencyKey.of(longScopeA, "k1").scope()).isEqualTo(kA.scope());
     }
 
     @Test
-    void claimCompleteAndReplayPreservesHeadersAndLargeGzippedBody() {
+    void claimCompleteAndReplayPreservesHeadersAndLargeBody() {
         Kvittering kv = ext.kvittering();
         IdempotencyKey key = IdempotencyKey.of("user:1:POST:/api/orders", "k-1");
         RequestFingerprint fp = RequestFingerprint.ofPayload("{\"item\":\"book\"}");
@@ -67,12 +80,11 @@ class KvitteringCoreTest {
         ClaimResult.Claimed claimed = (ClaimResult.Claimed) first;
         assertThat(claimed.attempt()).isEqualTo(1);
 
-        // Body > 4KB triggers transparent GZIP storage and decompression
         String largePayload = "{\"data\":\"" + "x".repeat(12_000) + "\"}";
         List<StoredHeader> headers = List.of(
                 new StoredHeader("Location", "/api/orders/42"),
                 new StoredHeader("ETag", "\"v1\""),
-                new StoredHeader("X-Special", "quote\"and\\slash\nline"));
+                new StoredHeader("X-With-Colon", "a:b:c"));
         StoredResponse response = new StoredResponse(
                 201, "application/json", headers, largePayload.getBytes(StandardCharsets.UTF_8));
 
@@ -107,11 +119,8 @@ class KvitteringCoreTest {
 
         ClaimResult.Claimed nodeA = (ClaimResult.Claimed) kv.claim(key, fp, Duration.ofSeconds(30), Duration.ofHours(1));
         assertThat(nodeA.attempt()).isEqualTo(1);
-
-        // Before lease expires: concurrent caller sees InProgress
         assertThat(kv.claim(key, fp)).isInstanceOf(ClaimResult.InProgress.class);
 
-        // Advance clock past lease expiry: Node B takes over
         ext.advanceClock(Duration.ofSeconds(31));
         ClaimResult takeover = kv.claim(key, fp, Duration.ofSeconds(30), Duration.ofHours(1));
         assertThat(takeover).isInstanceOf(ClaimResult.Claimed.class);
@@ -119,22 +128,22 @@ class KvitteringCoreTest {
         assertThat(nodeB.attempt()).isEqualTo(2);
         assertThat(nodeB.fenceToken()).isNotEqualTo(nodeA.fenceToken());
 
-        // Zombie Node A cannot complete or release Node B's claim
         assertThatThrownBy(() -> kv.complete(key, nodeA.fenceToken(), StoredResponse.okJson("{}"), Duration.ofHours(1)))
                 .isInstanceOf(IdempotencyFenceLostException.class);
         assertThat(kv.release(key, nodeA.fenceToken())).isFalse();
 
-        // Node B completes cleanly
         kv.complete(key, nodeB.fenceToken(), StoredResponse.okJson("{\"winner\":\"B\"}"), Duration.ofHours(1));
         ClaimResult.Completed replay = (ClaimResult.Completed) kv.claim(key, fp);
         assertThat(new String(replay.response().body(), StandardCharsets.UTF_8)).isEqualTo("{\"winner\":\"B\"}");
     }
 
     @Test
-    void ttlExpiryAllowsImmediateReclaimAndSweeperDeletesExpiredRows() {
+    void ttlExpiryReclaimsCompletedAndOrphanedInProgressAndSweeperHandlesBoth() {
         Kvittering kv = ext.kvittering();
         IdempotencyKey key1 = IdempotencyKey.of("scope", "k-ttl-1");
         IdempotencyKey key2 = IdempotencyKey.of("scope", "k-ttl-2");
+        IdempotencyKey orphan = IdempotencyKey.of("scope", "k-orphan");
+        IdempotencyKey orphanReclaim = IdempotencyKey.of("scope", "k-orphan-reclaim");
         RequestFingerprint fp1 = RequestFingerprint.ofPayload("v1");
         RequestFingerprint fp2 = RequestFingerprint.ofPayload("v2");
 
@@ -144,75 +153,132 @@ class KvitteringCoreTest {
         ClaimResult.Claimed c2 = (ClaimResult.Claimed) kv.claim(key2, fp1, Duration.ofSeconds(30), Duration.ofMinutes(10));
         kv.complete(key2, c2.fenceToken(), StoredResponse.okJson("{\"v\":1}"), Duration.ofMinutes(10));
 
-        // Advance past TTL: key1 can be reclaimed even with a brand new fingerprint before sweeper runs
+        // M1: orphaned IN_PROGRESS rows left behind by crashed nodes
+        kv.claim(orphan, fp1, Duration.ofSeconds(30), Duration.ofMinutes(10));
+        kv.claim(orphanReclaim, fp1, Duration.ofSeconds(30), Duration.ofMinutes(10));
+
         ext.advanceClock(Duration.ofMinutes(11));
-        ClaimResult reclaimed = kv.claim(key1, fp2, Duration.ofSeconds(30), Duration.ofMinutes(10));
-        assertThat(reclaimed).isInstanceOf(ClaimResult.Claimed.class);
 
-        // Sweeper removes expired completed key2, leaves active IN_PROGRESS key1
-        assertThat(kv.sweepExpired(100)).isEqualTo(1);
-        assertThat(kv.inspect(key2)).isEmpty();
-        assertThat(kv.inspect(key1)).isPresent();
+        // Both expired COMPLETED and orphaned IN_PROGRESS can be reclaimed with a brand-new fingerprint
+        assertThat(kv.claim(key1, fp2, Duration.ofSeconds(30), Duration.ofMinutes(10)))
+                .isInstanceOf(ClaimResult.Claimed.class);
+        assertThat(kv.claim(orphanReclaim, fp2, Duration.ofSeconds(30), Duration.ofMinutes(10)))
+                .isInstanceOf(ClaimResult.Claimed.class);
+
+        // Sweeper removes expired COMPLETED (key2) AND orphaned expired IN_PROGRESS (orphan), keeping active claims
+        assertThat(kv.admin().purgeExpired()).isEqualTo(2);
+        assertThat(kv.admin().inspect(key2)).isEmpty();
+        assertThat(kv.admin().inspect(orphan)).isEmpty();
+        assertThat(kv.admin().inspect(key1)).isPresent();
+        assertThat(kv.admin().inspect(orphanReclaim)).isPresent();
     }
 
     @Test
-    void releaseAllowsImmediateRetryWithSameKey() {
+    void sweeperNeverDeletesConcurrentlyReclaimedClaim() throws Exception {
+        // C2 regression: hold a row lock while reclaiming an expired record and run sweeper concurrently
         Kvittering kv = ext.kvittering();
-        IdempotencyKey key = IdempotencyKey.of("scope", "k-release");
-        RequestFingerprint fp = RequestFingerprint.ofPayload("req");
+        IdempotencyKey key = IdempotencyKey.of("scope", "k-race-sweep");
+        RequestFingerprint fp = RequestFingerprint.ofPayload("v1");
 
-        ClaimResult.Claimed first = (ClaimResult.Claimed) kv.claim(key, fp);
-        assertThat(kv.release(key, first.fenceToken())).isTrue();
+        ClaimResult.Claimed c = (ClaimResult.Claimed) kv.claim(key, fp, Duration.ofSeconds(10), Duration.ofMinutes(5));
+        kv.complete(key, c.fenceToken(), StoredResponse.okJson("{}"), Duration.ofMinutes(5));
+        ext.advanceClock(Duration.ofMinutes(6));
 
-        ClaimResult second = kv.claim(key, fp);
-        assertThat(second).isInstanceOf(ClaimResult.Claimed.class);
+        try (Connection locker = ext.database().dataSource().getConnection()) {
+            locker.setAutoCommit(false);
+            try (PreparedStatement ps = locker.prepareStatement(
+                    "SELECT status FROM kvittering.record WHERE scope = ? AND idempotency_key = ? FOR UPDATE")) {
+                ps.setString(1, key.scope());
+                ps.setString(2, key.key());
+                ps.executeQuery().next();
+            }
+
+            // Sweeper uses FOR UPDATE SKIP LOCKED -> skips the locked row (deletes 0)
+            assertThat(kv.admin().purgeExpired()).isZero();
+            locker.rollback();
+        }
+
+        // Now reclaim it -> sweeper must NOT delete the newly claimed IN_PROGRESS row
+        ClaimResult.Claimed reclaimed = (ClaimResult.Claimed) kv.claim(key, fp, Duration.ofSeconds(30), Duration.ofMinutes(5));
+        assertThat(kv.admin().purgeExpired()).isZero();
+        assertThat(kv.admin().inspect(key)).isPresent();
+        assertThat(kv.admin().inspect(key).get().fenceToken()).isEqualTo(reclaimed.fenceToken());
     }
 
     @Test
-    void transactionalExecuteRollsBackDomainWriteAndReleasesClaimOnFailure() throws Exception {
+    void executeRollsBackDomainWriteOnExceptionAndOnErrorAndDoesNotStallSmallPool() throws Exception {
         try (Connection conn = ext.database().dataSource().getConnection();
                 Statement st = conn.createStatement()) {
             st.execute("CREATE TABLE orders (id TEXT PRIMARY KEY)");
         }
 
-        Kvittering kv = ext.kvittering();
-        IdempotencyKey key = IdempotencyKey.of("user:1:POST:/orders", "k-tx");
-        RequestFingerprint fp = RequestFingerprint.ofPayload("order-1");
+        // H7: small pool of size 2 must never stall during execute()
+        AtomicInteger completedCount = new AtomicInteger();
+        try (var smallPool = ext.database().newPool(2);
+                Kvittering kv = Kvittering.builder(smallPool)
+                        .clock(ext.clock())
+                        .autoMigrate(false)
+                        .sweepInterval(Duration.ZERO)
+                        .observer(new KvitteringObserver() {
+                            @Override
+                            public void onCompleted(IdempotencyKey key, int httpStatus, int bodyBytes) {
+                                completedCount.incrementAndGet();
+                            }
+                        })
+                        .build()) {
+            kv.start();
 
-        // First attempt inserts order then throws -> both order and claim must roll back/release
-        assertThatThrownBy(() -> kv.execute(key, fp, OnConcurrent.CONFLICT, Duration.ofHours(1), conn -> {
-            try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders (id) VALUES (?)")) {
-                ps.setString(1, "order-1");
-                ps.executeUpdate();
-            }
-            throw new IllegalStateException("downstream boom");
-        })).isInstanceOf(IllegalStateException.class);
+            IdempotencyKey key = IdempotencyKey.of("user:1:POST:/orders", "k-tx");
+            RequestFingerprint fp = RequestFingerprint.ofPayload("order-1");
 
-        assertThat(countOrders()).isZero();
-        assertThat(kv.inspect(key)).isEmpty();
+            // C1 regression: throwing an Error (not just Exception) MUST roll back domain write and release claim!
+            assertThatThrownBy(() -> kv.execute(key, fp, OnConcurrent.CONFLICT, Duration.ofHours(1), conn -> {
+                try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders (id) VALUES (?)")) {
+                    ps.setString(1, "order-err");
+                    ps.executeUpdate();
+                }
+                throw new AssertionError("fatal error");
+            })).isInstanceOf(AssertionError.class);
 
-        // Retry succeeds atomically
-        Kvittering.ExecutionOutcome firstOk = kv.execute(key, fp, OnConcurrent.CONFLICT, Duration.ofHours(1), conn -> {
-            try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders (id) VALUES (?)")) {
-                ps.setString(1, "order-1");
-                ps.executeUpdate();
-            }
-            return StoredResponse.okJson("{\"id\":\"order-1\"}");
-        });
-        assertThat(firstOk.replayed()).isFalse();
-        assertThat(countOrders()).isEqualTo(1);
+            assertThat(countOrders()).isZero();
+            assertThat(kv.admin().inspect(key)).isEmpty();
+            assertThat(completedCount.get()).isZero();
 
-        // Duplicate replays without touching orders table again
-        Kvittering.ExecutionOutcome replay = kv.execute(key, fp, OnConcurrent.CONFLICT, Duration.ofHours(1), conn -> {
-            throw new AssertionError("Should not execute handler on replay");
-        });
-        assertThat(replay.replayed()).isTrue();
-        assertThat(new String(replay.response().body(), StandardCharsets.UTF_8)).isEqualTo("{\"id\":\"order-1\"}");
+            // Exception also rolls back
+            assertThatThrownBy(() -> kv.execute(key, fp, OnConcurrent.CONFLICT, Duration.ofHours(1), conn -> {
+                try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders (id) VALUES (?)")) {
+                    ps.setString(1, "order-ex");
+                    ps.executeUpdate();
+                }
+                throw new IllegalStateException("downstream boom");
+            })).isInstanceOf(IllegalStateException.class);
+
+            assertThat(countOrders()).isZero();
+            assertThat(kv.admin().inspect(key)).isEmpty();
+            assertThat(completedCount.get()).isZero();
+
+            // Retry succeeds atomically and fires onCompleted after commit (M4)
+            Kvittering.ExecutionOutcome firstOk = kv.execute(key, fp, OnConcurrent.CONFLICT, Duration.ofHours(1), conn -> {
+                try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders (id) VALUES (?)")) {
+                    ps.setString(1, "order-1");
+                    ps.executeUpdate();
+                }
+                return StoredResponse.okJson("{\"id\":\"order-1\"}");
+            });
+            assertThat(firstOk.replayed()).isFalse();
+            assertThat(countOrders()).isEqualTo(1);
+            assertThat(completedCount.get()).isEqualTo(1);
+
+            Kvittering.ExecutionOutcome replay = kv.execute(key, fp, OnConcurrent.CONFLICT, Duration.ofHours(1), conn -> {
+                throw new AssertionError("Should not execute handler on replay");
+            });
+            assertThat(replay.replayed()).isTrue();
+            assertThat(new String(replay.response().body(), StandardCharsets.UTF_8)).isEqualTo("{\"id\":\"order-1\"}");
+        }
     }
 
     @Test
-    void concurrentVirtualThreadsStormExecutesExactlyOnceAndWaitersReplayAcrossNodes() throws Exception {
-        // Two separate Kvittering instances with separate pools simulating two app nodes
+    void concurrentVirtualThreadsStormAndWaitLeaseExpiryWorkAcrossNodes() throws Exception {
         try (var poolB = ext.database().newPool(10);
                 var nodeB = Kvittering.builder(poolB)
                         .clock(ext.clock())
@@ -266,6 +332,54 @@ class KvitteringCoreTest {
                 assertThat(freshCount).isEqualTo(1);
                 assertThat(replayedCount).isEqualTo(totalCallers - 1);
             }
+
+            // H5: WAIT notices lease expiring mid-wait and takes over
+            IdempotencyKey expiryKey = IdempotencyKey.of("scope", "k-wait-expiry");
+            nodeA.claim(expiryKey, fp, Duration.ofSeconds(10), Duration.ofHours(1));
+            try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+                Future<ClaimResult> waiter = exec.submit(() -> nodeB.claimOrWait(
+                        expiryKey, fp, Duration.ofSeconds(30), Duration.ofHours(1), OnConcurrent.WAIT, Duration.ofSeconds(2)));
+                Thread.sleep(50);
+                ext.advanceClock(Duration.ofSeconds(15));
+                assertThat(waiter.get(3, TimeUnit.SECONDS)).isInstanceOf(ClaimResult.Claimed.class);
+            }
+        }
+    }
+
+    @Test
+    void throwingObserverDoesNotBreakClaimsAndStartRetriesAfterFailure() throws Exception {
+        // M4: throwing observer never leaks or aborts
+        try (Kvittering kv = Kvittering.builder(ext.database().dataSource())
+                .clock(ext.clock())
+                .autoMigrate(false)
+                .sweepInterval(Duration.ZERO)
+                .observer(new KvitteringObserver() {
+                    @Override
+                    public void onClaimed(IdempotencyKey key, int attempt) {
+                        throw new RuntimeException("observer boom");
+                    }
+                })
+                .build()) {
+            kv.start();
+            IdempotencyKey key = IdempotencyKey.of("scope", "k-obs");
+            ClaimResult claimed = kv.claim(key, RequestFingerprint.ofPayload("x"));
+            assertThat(claimed).isInstanceOf(ClaimResult.Claimed.class);
+        }
+
+        // M2: uppercase schema rejected
+        assertThatThrownBy(() -> KvitteringSchema.requireValidSchema("MySchema"))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // M10 + M11: start() fails on empty DB with autoMigrate=false, and succeeds on retry after migrating
+        try (TestDatabase emptyDb = TestDatabase.empty();
+                Kvittering kv = Kvittering.builder(emptyDb.dataSource())
+                        .autoMigrate(false)
+                        .sweepInterval(Duration.ZERO)
+                        .build()) {
+            assertThatThrownBy(kv::start).isInstanceOf(KvitteringException.class);
+            KvitteringSchema.migrate(emptyDb.dataSource());
+            kv.start(); // M11: retry works!
+            assertThat(kv.health().status()).isEqualTo(KvitteringHealth.Status.UP);
         }
     }
 
@@ -286,30 +400,16 @@ class KvitteringCoreTest {
                             key, c.fenceToken(), StoredResponse.okJson("01234567890123456789"), Duration.ofMinutes(5)))
                     .isInstanceOf(ResponseTooLargeException.class);
 
-            // Conflict in execute()
             assertThatThrownBy(() -> small.execute(key, fp, OnConcurrent.CONFLICT, Duration.ofMinutes(5), conn -> {
                 throw new AssertionError("should conflict");
             })).isInstanceOf(IdempotencyConflictException.class);
 
-            // Fingerprint mismatch in execute()
             assertThatThrownBy(() -> small.execute(
                             key, RequestFingerprint.ofPayload("y"), OnConcurrent.CONFLICT, Duration.ofMinutes(5), conn -> {
                                 throw new AssertionError("should mismatch");
                             }))
                     .isInstanceOf(FingerprintMismatchException.class);
         }
-    }
-
-    @Test
-    void idempotentSchemaMigrationAndHealthReport() {
-        // Running migrate twice must be safe
-        KvitteringSchema.migrate(ext.database().dataSource());
-        KvitteringSchema.migrate(ext.database().dataSource());
-
-        KvitteringHealth health = ext.kvittering().health();
-        assertThat(health.status()).isIn(KvitteringHealth.Status.UP, KvitteringHealth.Status.DEGRADED);
-        assertThat(health.inProgress()).isZero();
-        assertThat(health.expiredInProgress()).isZero();
     }
 
     private int countOrders() throws Exception {

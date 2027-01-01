@@ -5,27 +5,33 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.Objects;
 import java.util.Set;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.util.ContentCachingResponseWrapper;
 
 /**
- * Wraps mutating HTTP requests with {@link BoundedCachingRequestWrapper} and {@link ContentCachingResponseWrapper}
- * so Kvittering can fingerprint request bodies and capture responses in {@code NON_TRANSACTIONAL} mode.
+ * Wraps only non-safe HTTP requests that actually carry the configured idempotency header, so unrelated
+ * endpoints (including async, streaming, and large-upload POSTs) pass through untouched.
  */
 public final class KvitteringRequestFilter extends OncePerRequestFilter {
 
     private static final Set<String> SAFE_METHODS = Set.of("GET", "HEAD", "OPTIONS", "TRACE");
 
-    private final int maxRequestBodyBytes;
+    private final String headerName;
 
-    public KvitteringRequestFilter(int maxRequestBodyBytes) {
-        this.maxRequestBodyBytes = maxRequestBodyBytes;
+    public KvitteringRequestFilter(String headerName) {
+        this.headerName = Objects.requireNonNull(headerName, "headerName");
     }
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return SAFE_METHODS.contains(request.getMethod());
+        return SAFE_METHODS.contains(request.getMethod()) || request.getHeader(headerName) == null;
+    }
+
+    @Override
+    protected boolean shouldNotFilterAsyncDispatch() {
+        return false;
     }
 
     @Override
@@ -37,7 +43,7 @@ public final class KvitteringRequestFilter extends OncePerRequestFilter {
         BoundedCachingRequestWrapper wrappedRequest =
                 request instanceof BoundedCachingRequestWrapper existing
                         ? existing
-                        : new BoundedCachingRequestWrapper(request, maxRequestBodyBytes);
+                        : new BoundedCachingRequestWrapper(request);
         ContentCachingResponseWrapper wrappedResponse =
                 response instanceof ContentCachingResponseWrapper existing
                         ? existing
@@ -45,7 +51,9 @@ public final class KvitteringRequestFilter extends OncePerRequestFilter {
         try {
             filterChain.doFilter(wrappedRequest, wrappedResponse);
         } finally {
-            wrappedResponse.copyBodyToResponse();
+            if (!wrappedRequest.isAsyncStarted()) {
+                wrappedResponse.copyBodyToResponse();
+            }
         }
     }
 }

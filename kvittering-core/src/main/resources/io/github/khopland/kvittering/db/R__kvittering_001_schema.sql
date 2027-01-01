@@ -1,5 +1,6 @@
 -- Kvittering core schema. Pure DDL: no functions, no triggers, no stored procedures.
--- Used directly by KvitteringSchema, Flyway (classpath:io/github/khopland/kvittering/db),
+-- Shipped as a Flyway repeatable migration (R__) so it never collides with an application's V1__ scripts.
+-- Used identically by KvitteringSchema, Flyway (classpath:io/github/khopland/kvittering/db),
 -- and Liquibase (io/github/khopland/kvittering/db/liquibase/kvittering-changelog.xml).
 
 DO $$
@@ -26,9 +27,8 @@ CREATE TABLE IF NOT EXISTS kvittering.record (
     request_fingerprint BYTEA       NOT NULL,
     http_status         SMALLINT,
     content_type        TEXT,
-    response_headers    JSONB,
+    response_headers    TEXT,
     response_body       BYTEA,
-    body_encoding       TEXT        NOT NULL DEFAULT 'IDENTITY' CHECK (body_encoding IN ('IDENTITY', 'GZIP')),
     created_at          TIMESTAMPTZ NOT NULL,
     started_at          TIMESTAMPTZ NOT NULL,
     lease_until         TIMESTAMPTZ,
@@ -38,8 +38,7 @@ CREATE TABLE IF NOT EXISTS kvittering.record (
 );
 
 CREATE INDEX IF NOT EXISTS idx_kvittering_record_expires
-    ON kvittering.record (expires_at)
-    WHERE status = 'COMPLETED';
+    ON kvittering.record (expires_at);
 
 CREATE INDEX IF NOT EXISTS idx_kvittering_record_in_progress
     ON kvittering.record (lease_until)

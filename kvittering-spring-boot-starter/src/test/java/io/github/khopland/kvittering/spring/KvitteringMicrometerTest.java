@@ -40,7 +40,6 @@ class KvitteringMicrometerTest {
             RequestFingerprint fp1 = RequestFingerprint.ofPayload("one");
             RequestFingerprint fp2 = RequestFingerprint.ofPayload("two");
 
-            // Claim, conflict, fingerprint mismatch, complete, replay
             ClaimResult.Claimed c1 = (ClaimResult.Claimed) kv.claim(k1, fp1, Duration.ofSeconds(30), Duration.ofMinutes(5));
             assertThat(registry.get("kvittering.in_progress").gauge().value()).isEqualTo(1.0);
             assertThat(kv.claim(k1, fp1)).isInstanceOf(ClaimResult.InProgress.class);
@@ -48,7 +47,6 @@ class KvitteringMicrometerTest {
             kv.complete(k1, c1.fenceToken(), StoredResponse.okJson("{\"ok\":true}"), Duration.ofMinutes(5));
             assertThat(kv.claim(k1, fp1)).isInstanceOf(ClaimResult.Completed.class);
 
-            // Lease takeover + fence loss + release
             ClaimResult.Claimed c2a = (ClaimResult.Claimed) kv.claim(k2, fp1, Duration.ofSeconds(10), Duration.ofMinutes(5));
             clock.advance(Duration.ofSeconds(15));
             assertThat(registry.get("kvittering.expired_in_progress").gauge().value()).isEqualTo(1.0);
@@ -57,9 +55,8 @@ class KvitteringMicrometerTest {
                     .isInstanceOf(IdempotencyFenceLostException.class);
             assertThat(kv.release(k2, c2b.fenceToken())).isTrue();
 
-            // Sweep expired k1
             clock.advance(Duration.ofMinutes(10));
-            assertThat(kv.sweepExpired(100)).isEqualTo(1);
+            assertThat(kv.admin().purgeExpired()).isEqualTo(1);
 
             assertThat(registry.get("kvittering.claims").counter().count()).isEqualTo(3.0);
             assertThat(registry.get("kvittering.lease.takeovers").counter().count()).isEqualTo(1.0);

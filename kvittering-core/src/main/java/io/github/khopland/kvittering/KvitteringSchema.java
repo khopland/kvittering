@@ -20,12 +20,13 @@ import javax.sql.DataSource;
 /**
  * Manages Kvittering's PostgreSQL schema for built-in startup migration, Flyway, and Liquibase.
  *
- * <p>All three paths execute the exact same versioned SQL scripts under {@code io/github/khopland/kvittering/db/}:
+ * <p>All three paths execute the exact same idempotent SQL script under {@code io/github/khopland/kvittering/db/}:
  *
  * <ul>
  *   <li><strong>Built-in:</strong> {@link #migrate(DataSource, String)} (enabled by default).
  *   <li><strong>Flyway:</strong> point Flyway at {@link #FLYWAY_LOCATION} for the default {@code kvittering}
- *       schema, or wrap {@link #scripts(String)} in Flyway {@code JavaMigration}s for a custom schema.
+ *       schema (shipped as a repeatable {@code R__} migration so it never clashes with an app's {@code V1__}),
+ *       or wrap {@link #scripts(String)} in repeatable Flyway {@code JavaMigration}s for a custom schema.
  *   <li><strong>Liquibase:</strong> include {@link #LIQUIBASE_CHANGELOG} from your master changelog and
  *       optionally set the {@code kvittering.schema} Liquibase property.
  * </ul>
@@ -38,12 +39,13 @@ public final class KvitteringSchema {
             "io/github/khopland/kvittering/db/liquibase/kvittering-changelog.xml";
     public static final int CURRENT_VERSION = 1;
 
-    private static final Pattern SCHEMA_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,62}");
+    // Lowercase only so unquoted Postgres identifiers always match pg_namespace / information_schema.
+    private static final Pattern SCHEMA_NAME = Pattern.compile("[a-z_][a-z0-9_]{0,62}");
     private static final String DB_RESOURCE_DIR = "/io/github/khopland/kvittering/db/";
     private static final long ADVISORY_LOCK_NAMESPACE = 0x6B76_6974_7465_7200L; // "kvitter\0"
 
     private static final List<ScriptEntry> SCRIPTS = List.of(
-            new ScriptEntry(1, "V001__kvittering_schema.sql", "Initial Kvittering schema"));
+            new ScriptEntry(1, "R__kvittering_001_schema.sql", "Initial Kvittering schema"));
 
     private record ScriptEntry(int version, String fileName, String description) {}
 
@@ -62,7 +64,7 @@ public final class KvitteringSchema {
         Objects.requireNonNull(schema, "schema");
         if (!SCHEMA_NAME.matcher(schema).matches()) {
             throw new IllegalArgumentException(
-                    "Invalid Postgres schema name (must match " + SCHEMA_NAME + "): " + schema);
+                    "Invalid Postgres schema name (must be lowercase and match " + SCHEMA_NAME + "): " + schema);
         }
         return schema;
     }
@@ -102,6 +104,7 @@ public final class KvitteringSchema {
 
         try (Connection conn = dataSource.getConnection()) {
             boolean originalAutoCommit = conn.getAutoCommit();
+            boolean committed = false;
             try {
                 conn.setAutoCommit(false);
                 acquireMigrationLock(conn, validSchema);
@@ -114,14 +117,15 @@ public final class KvitteringSchema {
                     }
                 }
                 conn.commit();
-            } catch (SQLException e) {
-                try {
-                    conn.rollback();
-                } catch (SQLException suppressed) {
-                    e.addSuppressed(suppressed);
-                }
-                throw e;
+                committed = true;
             } finally {
+                if (!committed) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException ignored) {
+                        // Best-effort rollback on failure
+                    }
+                }
                 try {
                     conn.setAutoCommit(originalAutoCommit);
                 } catch (SQLException ignored) {

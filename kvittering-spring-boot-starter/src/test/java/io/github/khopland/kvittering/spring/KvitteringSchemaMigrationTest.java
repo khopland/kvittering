@@ -35,12 +35,18 @@ import org.flywaydb.core.api.MigrationVersion;
 import org.flywaydb.core.api.migration.Context;
 import org.flywaydb.core.api.migration.JavaMigration;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
 /**
- * Verifies that the built-in migrator, Flyway, and Liquibase all create the exact same PostgreSQL schema
- * (for both the default {@code kvittering} schema and a custom schema) and work with {@code autoMigrate=false}.
+ * Verifies built-in migration, Flyway (including alongside an app's own V1__ and real Spring Boot boot order),
+ * and Liquibase (including real Spring Boot boot order) on default and custom schemas.
  */
 class KvitteringSchemaMigrationTest {
 
@@ -48,7 +54,7 @@ class KvitteringSchemaMigrationTest {
     void builtInMigratorWorksOnDefaultAndCustomSchemaAndIsIdempotent() throws Exception {
         try (TestDatabase db = TestDatabase.empty()) {
             KvitteringSchema.migrate(db.dataSource());
-            KvitteringSchema.migrate(db.dataSource()); // idempotent re-run
+            KvitteringSchema.migrate(db.dataSource());
             assertSchemaContents(db.dataSource(), "kvittering");
             assertRoundTripWorks(db.dataSource(), "kvittering");
         }
@@ -62,33 +68,38 @@ class KvitteringSchemaMigrationTest {
     }
 
     @Test
-    void flywayMigratesDefaultSchemaViaClasspathLocation() throws Exception {
+    void flywayMigratesAlongsideAppV1WithoutVersionClash() throws Exception {
         try (TestDatabase db = TestDatabase.empty()) {
             Flyway.configure()
                     .dataSource(db.dataSource())
-                    .locations(KvitteringSchema.FLYWAY_LOCATION)
+                    .locations("classpath:db/app-migration", KvitteringSchema.FLYWAY_LOCATION)
                     .load()
                     .migrate();
 
             assertSchemaContents(db.dataSource(), "kvittering");
+            assertThat(queryStrings(
+                            db.dataSource(),
+                            "SELECT table_name FROM information_schema.tables "
+                                    + "WHERE table_schema = 'public' AND table_name = 'app_items'"))
+                    .containsExactly("app_items");
             assertRoundTripWorks(db.dataSource(), "kvittering");
         }
     }
 
     @Test
-    void flywayMigratesCustomSchemaViaJavaMigrations() throws Exception {
+    void flywayMigratesCustomSchemaViaRepeatableJavaMigrations() throws Exception {
         String customSchema = "payments_idem";
         try (TestDatabase db = TestDatabase.empty()) {
             JavaMigration[] migrations = KvitteringSchema.scripts(customSchema).stream()
                     .map(script -> new JavaMigration() {
                         @Override
                         public MigrationVersion getVersion() {
-                            return MigrationVersion.fromVersion(String.valueOf(script.version()));
+                            return null; // repeatable: never clashes with app V1__
                         }
 
                         @Override
                         public String getDescription() {
-                            return script.description();
+                            return "kvittering_" + script.version() + "_" + customSchema;
                         }
 
                         @Override
@@ -112,7 +123,7 @@ class KvitteringSchemaMigrationTest {
 
             Flyway.configure()
                     .dataSource(db.dataSource())
-                    .locations(new String[0])
+                    .locations("classpath:db/app-migration")
                     .javaMigrations(migrations)
                     .load()
                     .migrate();
@@ -123,21 +134,56 @@ class KvitteringSchemaMigrationTest {
     }
 
     @Test
-    void liquibaseMigratesDefaultSchema() throws Exception {
+    void springBootStartsCleanlyWithFlywayAndAutoMigrateFalse() throws Exception {
+        // C8 regression: @DependsOnDatabaseInitialization guarantees Flyway runs before Kvittering.start()
+        try (TestDatabase db = TestDatabase.empty()) {
+            SpringApplication app = new SpringApplication(EmptyDbBootApp.class);
+            app.setWebApplicationType(WebApplicationType.NONE);
+            app.addInitializers(ctx -> ctx.getBeanFactory().registerSingleton("dataSource", db.dataSource()));
+            try (ConfigurableApplicationContext ctx = app.run(
+                    "--kvittering.auto-migrate=false",
+                    "--kvittering.sweep-interval=0s",
+                    "--spring.flyway.enabled=true",
+                    "--spring.flyway.locations=classpath:db/app-migration," + KvitteringSchema.FLYWAY_LOCATION,
+                    "--spring.liquibase.enabled=false")) {
+                assertThat(ctx.getBean(Kvittering.class)).isNotNull();
+                assertSchemaContents(db.dataSource(), "kvittering");
+            }
+        }
+    }
+
+    @Test
+    void springBootStartsCleanlyWithLiquibaseAndCustomSchemaAndAutoMigrateFalse() throws Exception {
+        // C8 regression: @DependsOnDatabaseInitialization guarantees Liquibase runs before Kvittering.start()
+        try (TestDatabase db = TestDatabase.empty()) {
+            SpringApplication app = new SpringApplication(EmptyDbBootApp.class);
+            app.setWebApplicationType(WebApplicationType.NONE);
+            app.addInitializers(ctx -> ctx.getBeanFactory().registerSingleton("dataSource", db.dataSource()));
+            try (ConfigurableApplicationContext ctx = app.run(
+                    "--kvittering.auto-migrate=false",
+                    "--kvittering.schema=billing_idem",
+                    "--kvittering.sweep-interval=0s",
+                    "--spring.flyway.enabled=false",
+                    "--spring.liquibase.enabled=true",
+                    "--spring.liquibase.change-log=classpath:" + KvitteringSchema.LIQUIBASE_CHANGELOG,
+                    "--spring.liquibase.parameters.kvittering.schema=billing_idem")) {
+                assertThat(ctx.getBean(Kvittering.class)).isNotNull();
+                assertSchemaContents(db.dataSource(), "billing_idem");
+            }
+        }
+    }
+
+    @Test
+    void liquibaseMigratesDefaultAndCustomSchemaDirectly() throws Exception {
         try (TestDatabase db = TestDatabase.empty()) {
             runLiquibase(db.dataSource(), null);
             assertSchemaContents(db.dataSource(), "kvittering");
             assertRoundTripWorks(db.dataSource(), "kvittering");
         }
-    }
-
-    @Test
-    void liquibaseMigratesCustomSchemaViaParameter() throws Exception {
-        String customSchema = "billing_idem";
         try (TestDatabase db = TestDatabase.empty()) {
-            runLiquibase(db.dataSource(), customSchema);
-            assertSchemaContents(db.dataSource(), customSchema);
-            assertRoundTripWorks(db.dataSource(), customSchema);
+            runLiquibase(db.dataSource(), "custom_idem");
+            assertSchemaContents(db.dataSource(), "custom_idem");
+            assertRoundTripWorks(db.dataSource(), "custom_idem");
         }
     }
 
@@ -146,7 +192,6 @@ class KvitteringSchemaMigrationTest {
         try (TestDatabase db = TestDatabase.empty();
                 Kvittering kv = Kvittering.builder(db.dataSource())
                         .autoMigrate(false)
-                        .verifySchema(true)
                         .sweepInterval(Duration.ZERO)
                         .build()) {
             assertThatThrownBy(kv::start)
@@ -156,24 +201,28 @@ class KvitteringSchemaMigrationTest {
     }
 
     @Test
-    void everySqlScriptHasMatchingLiquibaseChangeset() throws Exception {
-        for (String script : KvitteringSchema.scriptNames()) {
-            String changelog = "/io/github/khopland/kvittering/db/liquibase/changes/" + script.replace(".sql", ".xml");
-            try (InputStream in = KvitteringSchema.class.getResourceAsStream(changelog)) {
-                assertThat(in).as("Liquibase changelog %s", changelog).isNotNull();
-                var doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(in);
-                NodeList changeSets = doc.getElementsByTagName("changeSet");
-                assertThat(changeSets.getLength()).isEqualTo(1);
-                String prefix = "kvittering-" + script.substring(1, script.indexOf("__")) + "-";
-                assertThat(((Element) changeSets.item(0)).getAttribute("id")).startsWith(prefix);
+    void liquibaseChangelogHasExplicitLogicalFilePathAndReferencesSqlScript() throws Exception {
+        String path = "/" + KvitteringSchema.LIQUIBASE_CHANGELOG;
+        try (InputStream in = KvitteringSchema.class.getResourceAsStream(path)) {
+            assertThat(in).isNotNull();
+            var doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(in);
+            Element root = doc.getDocumentElement();
+            assertThat(root.getAttribute("logicalFilePath")).isEqualTo(KvitteringSchema.LIQUIBASE_CHANGELOG);
+            NodeList sqlFiles = doc.getElementsByTagName("sqlFile");
+            assertThat(sqlFiles.getLength()).isEqualTo(1);
+            Element sqlFile = (Element) sqlFiles.item(0);
+            assertThat(sqlFile.getAttribute("path")).isEqualTo("../R__kvittering_001_schema.sql");
+            assertThat(sqlFile.getAttribute("relativeToChangelogFile")).isEqualTo("true");
+            assertThat(sqlFile.getAttribute("splitStatements")).isEqualTo("false");
+        }
+    }
 
-                NodeList sqlFiles = doc.getElementsByTagName("sqlFile");
-                assertThat(sqlFiles.getLength()).isEqualTo(1);
-                Element sqlFile = (Element) sqlFiles.item(0);
-                assertThat(sqlFile.getAttribute("path")).isEqualTo("../../" + script);
-                assertThat(sqlFile.getAttribute("relativeToChangelogFile")).isEqualTo("true");
-                assertThat(sqlFile.getAttribute("splitStatements")).isEqualTo("false");
-            }
+    @Configuration
+    @EnableAutoConfiguration
+    static class EmptyDbBootApp {
+        @Bean
+        String marker() {
+            return "ok";
         }
     }
 
@@ -222,7 +271,6 @@ class KvitteringSchemaMigrationTest {
         try (Kvittering kv = Kvittering.builder(dataSource)
                 .schema(schema)
                 .autoMigrate(false)
-                .verifySchema(true)
                 .sweepInterval(Duration.ZERO)
                 .build()) {
             kv.start();

@@ -82,4 +82,12 @@ public final class KvitteringExceptionHandler {
         problem.setTitle("Request Body Too Large");
         return ResponseEntity.status(HttpStatus.CONTENT_TOO_LARGE).body(problem);
     }
+
+    @ExceptionHandler(UnsupportedIdempotentMediaTypeException.class)
+    public ResponseEntity<ProblemDetail> handleUnsupportedMediaType(UnsupportedIdempotentMediaTypeException ex) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.UNSUPPORTED_MEDIA_TYPE, ex.getMessage());
+        problem.setType(URI.create("urn:kvittering:problem:unsupported-media-type"));
+        problem.setTitle("Unsupported Media Type");
+        return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE).body(problem);
+    }
 }

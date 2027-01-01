@@ -14,21 +14,23 @@ import java.nio.charset.StandardCharsets;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Lazily caches the incoming HTTP request body up to {@code maxBytes} so Kvittering can compute an exact
- * SHA-256 fingerprint before Spring MVC deserializes {@code @RequestBody}.
+ * Lazily caches an incoming request body only when {@link #cachedBody(int)} is called for fingerprinting.
+ * Non-idempotent endpoints that never call {@link #cachedBody(int)} stream directly from the underlying request
+ * with no size cap imposed by Kvittering.
  */
 final class BoundedCachingRequestWrapper extends HttpServletRequestWrapper {
 
-    private final int maxBytes;
     private byte @Nullable [] cachedBody;
 
-    BoundedCachingRequestWrapper(HttpServletRequest request, int maxBytes) {
+    BoundedCachingRequestWrapper(HttpServletRequest request) {
         super(request);
-        this.maxBytes = maxBytes;
     }
 
-    byte[] cachedBody() throws IOException {
+    byte[] cachedBody(int maxBytes) throws IOException {
         if (cachedBody != null) {
+            if (cachedBody.length > maxBytes) {
+                throw new RequestBodyTooLargeException(maxBytes);
+            }
             return cachedBody;
         }
         long declaredLength = getContentLengthLong();
@@ -54,7 +56,10 @@ final class BoundedCachingRequestWrapper extends HttpServletRequestWrapper {
 
     @Override
     public ServletInputStream getInputStream() throws IOException {
-        byte[] body = cachedBody();
+        byte[] body = this.cachedBody;
+        if (body == null) {
+            return super.getInputStream();
+        }
         ByteArrayInputStream in = new ByteArrayInputStream(body);
         return new ServletInputStream() {
             @Override
@@ -86,6 +91,9 @@ final class BoundedCachingRequestWrapper extends HttpServletRequestWrapper {
 
     @Override
     public BufferedReader getReader() throws IOException {
+        if (this.cachedBody == null) {
+            return super.getReader();
+        }
         String encoding = getCharacterEncoding();
         Charset charset = encoding != null ? Charset.forName(encoding) : StandardCharsets.UTF_8;
         return new BufferedReader(new InputStreamReader(getInputStream(), charset));
