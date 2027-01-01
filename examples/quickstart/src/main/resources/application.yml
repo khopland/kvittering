@@ -1,0 +1,11 @@
+spring:
+  application:
+    name: kvittering-quickstart
+  sql:
+    init:
+      mode: always
+
+kvittering:
+  default-ttl: 24h
+  lease-duration: 30s
+  default-wait-timeout: 5s

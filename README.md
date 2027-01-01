@@ -115,8 +115,11 @@ try (Kvittering kvittering = Kvittering.builder(dataSource).build()) {
 
 ## Documentation
 
+- [Quickstart example](examples/quickstart): runnable Spring Boot 4 + Docker Compose Postgres app + tests
+- [TanStack Query helper](docs/tanstack-query.md): drop-in ~60-line client helper for automatic retry keys
 - [Configuration & Schema Migration](docs/configuration.md): Flyway, Liquibase, properties, Micrometer, `KvitteringAdmin`
 - [Guarantees](docs/guarantees.md): atomicity, fencing, failure semantics, and deliberate limits
+- [Changelog](CHANGELOG.md), [Releasing](RELEASING.md), [Security](SECURITY.md), and [Contributing](CONTRIBUTING.md)
 
 ## Build
 
